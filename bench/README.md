@@ -1,0 +1,98 @@
+# Benchmarks and experiments
+
+Two kinds of measurement live here:
+
+| What | Where | Measures |
+|---|---|---|
+| Ceiling model | [ceiling/](ceiling/) (pgbench) | What PostgreSQL itself does for append, head read and delete, without outboxpg. This is the bound in PROBLEM.md §6. |
+| Package benchmarks | [../bench_test.go](../bench_test.go) (`go test -bench`) | `Enqueue` and the relay on top of PostgreSQL. |
+| Degradation | [experiments/head_scan.sh](experiments/head_scan.sh) | The relay's head read while a long transaction keeps deleted rows alive. |
+
+Everything uses the standard libpq variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`), or `OUTBOXPG_TEST_DSN` for Go. Point them at a **scratch database**: the scripts create and drop their own tables (`bench_ob`, `bench_head`), and the Go benchmarks use random `obtest_*` schemas.
+
+```sh
+# PostgreSQL alone
+CLIENTS="1 8 32" SECONDS_PER_RUN=10 BACKLOG=1000000 bench/ceiling/run.sh
+DEAD=200000 bench/experiments/head_scan.sh
+
+# The package
+export OUTBOXPG_TEST_DSN='host=... dbname=...'
+go test -run '^$' -bench 'Enqueue' -benchtime 5s -benchmem .
+go test -run '^$' -bench 'RelayDrain' -benchtime 200000x -count 3 -benchmem .
+```
+
+`BenchmarkRelayDrain` reports `msg/s`. `ack=0s` uses a publisher that returns at once, the relay's own ceiling. `ack=5ms` models a broker round trip with 64 keys in flight, the case PROBLEM.md §7.2 budgets. For `BenchmarkEnqueue*`, `ns/op` is wall time per transaction across all clients, so throughput is 1e9 / ns_op.
+
+## Results
+
+### Environment (2026-12-17)
+
+- Apple M4 laptop, 10 cores, 24 GiB, local SSD, macOS.
+- PostgreSQL 18.7 (Homebrew), on a Unix socket:
+  - `fsync=on`, `synchronous_commit=on`, `wal_sync_method=open_datasync`, `full_page_writes=on`;
+  - `shared_buffers=128MB`, `max_wal_size=1GB`.
+- Go 1.27.5; pgx v5.13.0.
+- **Background load:** a VM process (OrbStack) used between 0.5 and 2.7 cores during the runs. Results varied by up to about 2× between identical runs, so they are reported as ranges. Treat them as direction, not as a benchmark of record. Whether macOS flushed the drive's write cache on `fsync` was not checked; commits are likely faster than on a server.
+
+### Producer
+
+| Run | 1 client | 8 clients | 32 clients |
+|---|---|---|---|
+| Ceiling, `ceiling/producer.sql`, morning | 15.4k tx/s | 46k | 64k |
+| Ceiling, same script, afternoon (`run.sh`) | 4.3k | 3.8k–10.2k | 9.6k |
+| outboxpg `enqueue()` via pgbench, `-M prepared` | 3.1k–7.3k | 4.6k–10.6k | 11.2k |
+| `BenchmarkEnqueue` (Go, pgx) | 3.8k (263 µs) | 6.9k | 12.3k |
+
+The large drop between morning and afternoon is the same script on the same database, so it comes from the machine, not the code.
+
+The comparison that holds is the one from the same session, at 8 clients, three 10 s runs each, run in rotation:
+
+| Producer | Runs | Median |
+|---|---|---|
+| Bare table with an advisory lock | 10,248 / 11,795 / 9,841 | 10.2k |
+| outboxpg `enqueue()` | 10,642 / 4,631 / 9,645 | 9.6k |
+| A single-statement SQL alternative | 7,621 / 7,978 / 8,796 | 8.0k |
+
+The function adds no cost beyond the noise, and the Go client adds little over pgbench. A sequential loop of 2,000 transactions in Go breaks down as: begin 32 µs, enqueue 99 µs, commit 116 µs (the WAL flush).
+
+Allocations per `Enqueue` call: 46 allocations and 1.8 KB for one message; 107 allocations and 20 KB for ten.
+
+### Relay
+
+| Run | Result |
+|---|---|
+| Ceiling: one session, `ceiling/drain.sql` (read and delete 1,000 rows) | 1M rows in 7.0 s, 142k rows/s; morning run: under 6 s |
+| Ceiling: 8 producers and the drain together | producers at 6.6k tx/s, 85 rows left at the end; morning run: 38k tx/s, 82 rows left, `n_dead_tup` peaked at 1.3M |
+| `BenchmarkRelayDrain/ack=0s` | 33k–141k msg/s (backlog of 100k–200k over 10,000 keys) |
+| `BenchmarkRelayDrain/ack=5ms` | 7.7k–10.3k msg/s; bound 64 / 5 ms = 12.8k |
+| Relay allocations | 21 allocations and 2.1 KB per message |
+
+PROBLEM.md §7.2 targets at least 5k msg/s at a 5 ms ack with 64 keys in flight. The measured range is above it.
+
+### Long transactions
+
+`experiments/head_scan.sh` measures with `DEAD=200000`: rows deleted while a REPEATABLE READ transaction stays open, then `ORDER BY seq LIMIT 100`.
+
+| State | Buffers | Execution time |
+|---|---|---|
+| Snapshot held, 200k dead tuples | 1,632 | 7.8–9.8 ms |
+| After release and VACUUM | 3 | 0.1 ms |
+
+An earlier note in PROBLEM.md gave 0.9 ms for the first case. That figure was not reproduced, and the record now uses the numbers above.
+
+### Failover
+
+`failover_test.go`, with two relays in child processes, 800 messages over 20 keys, `LeaseTTL` 1 s, `LeaseRenew` 100 ms, and a table standing in for the broker. Three runs:
+
+| Scenario | Lost | Order violations | Duplicates | Longest gap |
+|---|---|---|---|---|
+| `kill -9` the leader | 0 | 0 | 112–124 | 983–997 ms |
+| `SIGSTOP` 300 ms, shorter than the lease | 0 | 0 | 0 | — |
+| `SIGSTOP` longer than the lease, then `SIGCONT` | 0 | 0 (no guarantee) | 308–353 | — |
+
+## Not measured yet
+
+- Cloud volumes such as RDS gp3, where commit latency is higher.
+- A real broker, with Kafka `acks=all`.
+- PgBouncer in transaction mode.
+- A soak of hours with a long transaction.
