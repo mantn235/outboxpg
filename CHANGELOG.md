@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Changed
+
+- Documented that every producer of a schema must use the same `Config.LockClass`. A mismatch is not detected and can publish a key out of order.
+
 ## [0.1.0] - 2026-12-18
 
 ### Added

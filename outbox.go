@@ -32,6 +32,12 @@ type Config struct {
 	Schema string
 	// LockClass namespaces the per-key advisory locks. Default DefaultLockClass.
 	// Change it only if another component already uses this class.
+	//
+	// Every process that enqueues into the same schema must use the same
+	// LockClass. The value is not stored in the database, so a mismatch is not
+	// detected: transactions with different classes do not wait for each
+	// other, and one key can commit out of seq order and be published out of
+	// order. To change it, stop every producer of the schema first.
 	LockClass int32
 	// Limits bound one Enqueue call.
 	Limits Limits
