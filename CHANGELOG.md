@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-18
+
 ### Added
 
 - `Outbox.Enqueue` (pgx) and `Outbox.EnqueueSQL` (`database/sql` with the pgx stdlib driver): append messages in the caller's transaction, in one round trip, with a per-key advisory lock that makes per-key commit order hold.
@@ -15,3 +17,6 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `Observer` events for metrics, tracing and logging.
 - `GrantSQL` for least-privilege producer and relay roles.
 - The `enqueue()` function runs with `search_path = pg_catalog, pg_temp`, so a caller's `search_path` cannot change what it resolves.
+
+[Unreleased]: https://github.com/mantn235/outboxpg/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/mantn235/outboxpg/releases/tag/v0.1.0
