@@ -1,0 +1,15 @@
+# Go build and test artifacts
+*.test
+*.out
+*.prof
+coverage.txt
+coverage.html
+
+# Local environment and OS files
+.DS_Store
+.env
+.env.*
+
+# Go workspace overrides (never commit go.work to a library module)
+go.work
+go.work.sum
