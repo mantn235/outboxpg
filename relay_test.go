@@ -12,6 +12,7 @@ import (
 	"time"
 )
 
+// newRelay returns a relay of o on testPool, and fails the test on error.
 func newRelay(t testing.TB, o *Outbox, p Publisher, cfg RelayConfig) *Relay {
 	t.Helper()
 	r, err := o.NewRelay(testPool, p, cfg)
@@ -146,9 +147,9 @@ func TestRelayDeadHoldsKeyOthersFlow(t *testing.T) {
 	runRelay(t, newRelay(t, o, rec, fastRelay(ev)))
 	waitFor(t, 15*time.Second, "others delivered", func() bool { return rec.n() == 2 })
 	waitFor(t, 15*time.Second, "dead event", func() bool { return ev.has(EventDead) })
-	time.Sleep(100 * time.Millisecond) // several passes: the held key stays held
+	time.Sleep(20 * fastRelay(nil).PollInterval)
 	if got := perKeyPayloads(rec.deliveries())["a"]; len(got) != 0 {
-		t.Fatalf("held key published %v", got)
+		t.Fatalf("held key published %v after several passes", got)
 	}
 
 	dead, err := o.ListDead(t.Context(), testPool, 10)
@@ -251,9 +252,9 @@ func TestRelayUnavailableOpensBreakerWithoutCountingAttempts(t *testing.T) {
 	runRelay(t, r)
 	waitFor(t, 15*time.Second, "breaker open", func() bool { return ev.has(EventBreakerOpened) && r.Status().BreakerOpen })
 	opened := calls.Load()
-	time.Sleep(1500 * time.Millisecond) // the breaker allows one probe at 1s
+	time.Sleep(breakerMinDelay + breakerMinDelay/2)
 	if c := calls.Load() - opened; c > 2 {
-		t.Fatalf("breaker did not pause delivery: %d calls while open", c)
+		t.Fatalf("breaker did not pause delivery: %d calls while open, want at most the probe after %v", c, breakerMinDelay)
 	}
 	down.Store(false)
 	waitFor(t, 10*time.Second, "all delivered", func() bool { return rec.n() == 10 })
@@ -285,9 +286,9 @@ func TestRelayPlainErrorsOnManyKeysAreAnOutage(t *testing.T) {
 	cfg.MaxAttempts = 2
 	runRelay(t, newRelay(t, o, rec, cfg))
 	waitFor(t, 15*time.Second, "breaker open", func() bool { return ev.has(EventBreakerOpened) })
-	time.Sleep(2500 * time.Millisecond) // probes at 1s and 3s fail
+	time.Sleep(2*breakerMinDelay + breakerMinDelay/2)
 	if n := count(t, o, "dead_at IS NOT NULL"); n != 0 {
-		t.Fatalf("outage dead-lettered %d messages", n)
+		t.Fatalf("outage dead-lettered %d messages after failed probes", n)
 	}
 	down.Store(false)
 	waitFor(t, 10*time.Second, "all delivered", func() bool { return rec.n() == 6 })
@@ -310,6 +311,9 @@ func TestRelayPanickingPublisherIsAnError(t *testing.T) {
 	}
 }
 
+// chainRec is a ChainPublisher that records each chain's payloads, then
+// publishes the chain one by one through the recorder. fail, if set, can end
+// a chain at index i with an error.
 type chainRec struct {
 	*recorder
 	mu     sync.Mutex
@@ -317,6 +321,7 @@ type chainRec struct {
 	fail   func(i int, d Delivery) error
 }
 
+// PublishChain records ds and returns how many of them were published.
 func (c *chainRec) PublishChain(ctx context.Context, ds []Delivery) (int, error) {
 	var ps []string
 	for _, d := range ds {
@@ -361,6 +366,8 @@ func TestRelayChainPublisherPartialAck(t *testing.T) {
 	}
 }
 
+// TestRelayByteWindowMakesProgress sets MaxWindowBytes below one payload, so
+// each pass reads exactly one row: the first row is always read.
 func TestRelayByteWindowMakesProgress(t *testing.T) {
 	o := newOutbox(t, Config{})
 	big := string(make([]byte, 64<<10))
@@ -375,7 +382,7 @@ func TestRelayByteWindowMakesProgress(t *testing.T) {
 	})
 	rec := newRecorder(t, nil)
 	cfg := fastRelay(ev)
-	cfg.MaxWindowBytes = 1000 // smaller than one payload: one row per pass
+	cfg.MaxWindowBytes = len(big) / 64
 	runRelay(t, newRelay(t, o, rec, cfg))
 	waitFor(t, 15*time.Second, "deliveries", func() bool { return rec.n() == 5 })
 	if m := maxPass.Load(); m != 1 {
@@ -456,6 +463,8 @@ func TestRelayRunErrors(t *testing.T) {
 	}
 }
 
+// TestRelayLeaderExclusivityAndFailover checks that a standby never leads
+// beside the leader, and takes over after the leader stops and releases.
 func TestRelayLeaderExclusivityAndFailover(t *testing.T) {
 	o := newOutbox(t, Config{})
 	rec := newRecorder(t, nil)
@@ -472,7 +481,7 @@ func TestRelayLeaderExclusivityAndFailover(t *testing.T) {
 	waitFor(t, 15*time.Second, "delivery", func() bool { return rec.n() == 1 })
 
 	termA := ra.Status().Term
-	stopA() // graceful: releases the lease
+	stopA()
 	waitFor(t, 15*time.Second, "b leads", func() bool { return rb.Status().Leader })
 	if tb := rb.Status().Term; tb <= termA {
 		t.Fatalf("term did not increase: %d -> %d", termA, tb)
@@ -532,26 +541,28 @@ func TestStaleTermWritesAreRejected(t *testing.T) {
 	if tag, _ := testPool.Exec(ctx, o.q.retry, seq, int64(0), "e", "me", term); tag.RowsAffected() != 1 {
 		t.Fatal("the current leader's write was rejected")
 	}
-	// A second acquire while the lease is live must fail.
 	if err := testPool.QueryRow(ctx, o.q.acquire, "other", int64(time.Minute/time.Microsecond)).Scan(&term); err == nil {
-		t.Fatal("acquired a live lease")
+		t.Fatal("a second holder acquired a live lease")
 	}
 }
 
+// TestRelayWakeAndNoGoroutineLeak polls too slowly for the delivery to come
+// from a poll, so only Wake can make it fast; a second Wake must not block.
+// After the relay stops, no goroutine of it may remain.
 func TestRelayWakeAndNoGoroutineLeak(t *testing.T) {
 	o := newOutbox(t, Config{})
 	before := runtime.NumGoroutine()
 	rec := newRecorder(t, nil)
 	cfg := fastRelay(nil)
-	cfg.PollInterval, cfg.IdleInterval = time.Second, 10*time.Second // only Wake can make it fast
+	cfg.PollInterval, cfg.IdleInterval = time.Second, 10*time.Second
 	r := newRelay(t, o, rec, cfg)
 	stop := runRelay(t, r)
 	waitFor(t, 15*time.Second, "leader", func() bool { return r.Status().Leader })
-	time.Sleep(50 * time.Millisecond) // let the first (empty) pass start its wait
+	time.Sleep(50 * time.Millisecond)
 	enqueue(t, o, msg("k", "1"))
 	start := time.Now()
 	r.Wake()
-	r.Wake() // never blocks
+	r.Wake()
 	waitFor(t, 15*time.Second, "delivery", func() bool { return rec.n() == 1 })
 	if d := time.Since(start); d > 500*time.Millisecond {
 		t.Fatalf("Wake did not start a pass: delivery took %v", d)

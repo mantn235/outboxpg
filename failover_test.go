@@ -17,9 +17,15 @@ import (
 // once its row commits, and its identity column records the order in which
 // the broker accepted messages, across processes.
 
+// helperEnv names the schema that the child process relays from. Its presence
+// makes TestFailoverHelperProcess act as the child.
 const helperEnv = "OUTBOXPG_FAILOVER_HELPER_SCHEMA"
 
-// TestFailoverHelperProcess is not a test: it is the child process body.
+// helperBrokerLatency is how long the child's publisher takes per message.
+const helperBrokerLatency = 2 * time.Millisecond
+
+// TestFailoverHelperProcess is not a test: it is the body of the child
+// process, and runs its relay until the parent kills it.
 func TestFailoverHelperProcess(t *testing.T) {
 	schema := os.Getenv(helperEnv)
 	if schema == "" {
@@ -30,7 +36,7 @@ func TestFailoverHelperProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	pub := PublisherFunc(func(ctx context.Context, d Delivery) error {
-		time.Sleep(2 * time.Millisecond) // broker latency
+		time.Sleep(helperBrokerLatency)
 		_, execErr := testPool.Exec(ctx, o.render(`INSERT INTO __S__.broker (message_id, key, holder) VALUES ($1::uuid, $2, $3)`),
 			d.ID.String(), d.Key, os.Getenv("OUTBOXPG_FAILOVER_HOLDER"))
 		return execErr
@@ -42,14 +48,17 @@ func TestFailoverHelperProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = r.Run(context.Background()) // until killed
+	_ = r.Run(context.Background())
 }
 
+// child is a relay running in another process of this test binary.
 type child struct {
 	cmd    *exec.Cmd
 	holder string
 }
 
+// startChild starts a child relay as holder. Cleanup resumes it, in case it
+// was stopped with SIGSTOP, then kills it.
 func startChild(t *testing.T, o *Outbox, holder string) *child {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestFailoverHelperProcess$", "-test.count=1")
@@ -66,12 +75,14 @@ func startChild(t *testing.T, o *Outbox, holder string) *child {
 	return c
 }
 
+// leaderHolder returns the holder of the live lease, or "" if none is live.
 func leaderHolder(t *testing.T, o *Outbox) string {
 	var h string
 	_ = testPool.QueryRow(t.Context(), o.render("SELECT holder FROM __S__.leader WHERE expires_at > now()")).Scan(&h)
 	return h
 }
 
+// failoverResult is what analyse found in the broker table.
 type failoverResult struct {
 	delivered, duplicates, violations int
 	gap                               time.Duration
@@ -79,7 +90,8 @@ type failoverResult struct {
 }
 
 // analyse checks broker order per key against seq order of enqueue, which
-// is commit order here (each key is enqueued by one sequential producer).
+// is commit order here (each key is enqueued by one sequential producer). It
+// reports an overlap when a key went back to a holder it had already left.
 func analyse(t *testing.T, o *Outbox, sent map[string][]ID) failoverResult {
 	rows, err := testPool.Query(t.Context(), o.render(
 		`SELECT message_id::text, key, holder, accepted_at FROM __S__.broker ORDER BY n`))
@@ -112,7 +124,7 @@ func analyse(t *testing.T, o *Outbox, sent map[string][]ID) failoverResult {
 		prev = at
 		if lastHolder[key] != "" && lastHolder[key] != holder {
 			if switched[key] {
-				res.overlap = true // the key went back to a holder it had left
+				res.overlap = true
 			}
 			switched[key] = true
 		}
@@ -134,6 +146,9 @@ func analyse(t *testing.T, o *Outbox, sent map[string][]ID) failoverResult {
 	return res
 }
 
+// setupFailover creates the broker table that child publishers insert into,
+// and enqueues 40 messages for each of 20 keys. It returns the IDs sent per
+// key, in enqueue order.
 func setupFailover(t *testing.T) (*Outbox, map[string][]ID) {
 	o := newOutbox(t, Config{})
 	if _, err := testPool.Exec(t.Context(), o.render(`CREATE TABLE __S__.broker (
@@ -157,15 +172,21 @@ func setupFailover(t *testing.T) (*Outbox, map[string][]ID) {
 	return o, sent
 }
 
+// waitLeader waits for a live lease held by a holder other than not.
 func waitLeader(t *testing.T, o *Outbox, not string) string {
 	var h string
 	waitFor(t, 15*time.Second, "a leader", func() bool { h = leaderHolder(t, o); return h != "" && h != not })
 	return h
 }
 
+// waitDrained waits until the messages table is empty.
 func waitDrained(t *testing.T, o *Outbox) {
 	waitFor(t, 60*time.Second, "outbox drained", func() bool { return count(t, o, "true") == 0 })
 }
+
+// maxTakeoverGap bounds the delivery gap after a crash: fastRelay's LeaseTTL
+// is 1s and the standby retries every LeaseRenew, with margin for slow CI.
+const maxTakeoverGap = 3 * time.Second
 
 // TestFailoverKill9 kills the leader mid-stream. The standby must take over
 // within about one lease, lose nothing and keep per-key order. Duplicates are
@@ -195,14 +216,17 @@ func TestFailoverKill9(t *testing.T) {
 	if res.delivered != 800 || res.violations != 0 {
 		t.Fatalf("delivered %d of 800, %d order violations", res.delivered, res.violations)
 	}
-	// LeaseTTL is 1s in fastRelay; the standby retries every LeaseRenew.
-	if res.gap > 3*time.Second {
+	if res.gap > maxTakeoverGap {
 		t.Fatalf("delivery gap %v is longer than the lease allows", res.gap)
 	}
-	if res.duplicates > 1000 { // ReadWindow
+	if res.duplicates > defaultReadWindow {
 		t.Fatalf("%d duplicates, more than one read window", res.duplicates)
 	}
 }
+
+// shortFreeze is shorter than LeaseTTL - LeaseRenew in fastRelay, so the frozen
+// leader's lease is still valid when it resumes.
+const shortFreeze = 300 * time.Millisecond
 
 // TestFailoverSIGSTOPWithinLease freezes the leader for less than its lease:
 // nobody takes over, and delivery resumes in order.
@@ -216,7 +240,7 @@ func TestFailoverSIGSTOPWithinLease(t *testing.T) {
 	if err := a.cmd.Process.Signal(syscall.SIGSTOP); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(300 * time.Millisecond) // < LeaseTTL - LeaseRenew
+	time.Sleep(shortFreeze)
 	if err := a.cmd.Process.Signal(syscall.SIGCONT); err != nil {
 		t.Fatal(err)
 	}

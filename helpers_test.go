@@ -19,6 +19,8 @@ import (
 // unless OUTBOXPG_TEST_REQUIRE_DB is set, as in CI.
 var testPool *pgxpool.Pool
 
+// TestMain connects testPool from OUTBOXPG_TEST_DSN. Without it, integration
+// tests skip.
 func TestMain(m *testing.M) {
 	code := func() int {
 		dsn := os.Getenv("OUTBOXPG_TEST_DSN")
@@ -43,6 +45,9 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+// needDB returns testPool, or skips the test without a database. With
+// OUTBOXPG_TEST_REQUIRE_DB set, as in CI, it fails instead, so a broken DSN
+// cannot pass as a run of skipped tests.
 func needDB(t testing.TB) *pgxpool.Pool {
 	t.Helper()
 	if testPool == nil {
@@ -54,6 +59,8 @@ func needDB(t testing.TB) *pgxpool.Pool {
 	return testPool
 }
 
+// randomSchema returns a fresh schema name, so tests can run in parallel and
+// against a shared database.
 func randomSchema() string {
 	var b [6]byte
 	_, _ = rand.Read(b[:])
@@ -80,6 +87,8 @@ func newOutbox(t testing.TB, cfg Config) *Outbox {
 	return o
 }
 
+// enqueue enqueues msgs in one committed transaction and fails the test on
+// any error.
 func enqueue(t testing.TB, o *Outbox, msgs ...Message) {
 	t.Helper()
 	ctx := t.Context()
@@ -96,10 +105,12 @@ func enqueue(t testing.TB, o *Outbox, msgs ...Message) {
 	}
 }
 
+// msg returns a message of key with payload.
 func msg(key, payload string) Message {
 	return Message{Key: key, Type: "test.event", Payload: []byte(payload)}
 }
 
+// count returns the number of rows in messages that match where.
 func count(t testing.TB, o *Outbox, where string) int {
 	t.Helper()
 	var n int
@@ -147,6 +158,7 @@ func runRelay(t testing.TB, r *Relay) (stop func()) {
 	return stop
 }
 
+// waitFor polls cond every 5ms and fails the test if it is still false after d.
 func waitFor(t testing.TB, d time.Duration, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(d)
@@ -168,10 +180,13 @@ type recorder struct {
 	fn       func(ctx context.Context, d Delivery) error
 }
 
+// newRecorder returns a recorder that calls fn, if not nil, for each delivery.
+// A delivery is recorded only when fn returns nil.
 func newRecorder(t testing.TB, fn func(ctx context.Context, d Delivery) error) *recorder {
 	return &recorder{t: t, inflight: map[string]bool{}, fn: fn}
 }
 
+// Publish records d and reports a concurrent publish of the same key.
 func (r *recorder) Publish(ctx context.Context, d Delivery) error {
 	if d.Key != "" {
 		r.mu.Lock()
@@ -198,12 +213,14 @@ func (r *recorder) Publish(ctx context.Context, d Delivery) error {
 	return err
 }
 
+// deliveries returns a copy of the recorded deliveries, in publish order.
 func (r *recorder) deliveries() []Delivery {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]Delivery(nil), r.got...)
 }
 
+// n returns the number of recorded deliveries.
 func (r *recorder) n() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -216,14 +233,17 @@ type events struct {
 	es []Event
 }
 
+// Observe records ev.
 func (e *events) Observe(_ context.Context, ev Event) {
 	e.mu.Lock()
 	e.es = append(e.es, ev)
 	e.mu.Unlock()
 }
 
+// has reports whether an event of kind k was observed.
 func (e *events) has(k EventKind) bool { return e.count(k) > 0 }
 
+// count returns how many events of kind k were observed.
 func (e *events) count(k EventKind) int {
 	e.mu.Lock()
 	defer e.mu.Unlock()

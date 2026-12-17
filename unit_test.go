@@ -3,14 +3,17 @@ package outboxpg
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 )
 
+// TestDeterministicIDMatchesRFCVector compares with the value Python's
+// uuid.uuid5 returns for the DNS namespace and "www.example.com".
 func TestDeterministicIDMatchesRFCVector(t *testing.T) {
-	// Reference value from Python uuid.uuid5 with the DNS namespace.
 	ns, err := ParseID("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
 	if err != nil {
 		t.Fatal(err)
@@ -174,6 +177,7 @@ func TestEnqueueArgsLockOrderAndNoMutation(t *testing.T) {
 	}
 }
 
+// dueRow returns a due row of key at seq.
 func dueRow(seq int64, key string) row {
 	return row{seq: seq, msg: Message{Key: key}, due: true}
 }
@@ -234,7 +238,8 @@ func TestTruncateText(t *testing.T) {
 	if got := truncateText("a\x00b\xffc", 100); got != "ab�c" {
 		t.Fatalf("got %q", got)
 	}
-	s := strings.Repeat("é", 10) // 2 bytes each
+	const twoByteRune = "é"
+	s := strings.Repeat(twoByteRune, 10)
 	got := truncateText(s, 5)
 	if got != "éé" || !utf8.ValidString(got) {
 		t.Fatalf("got %q", got)
@@ -287,59 +292,62 @@ func TestRelayConfigValidation(t *testing.T) {
 	}
 }
 
+// breakerStep is one call of updateBreaker and the state it must leave.
+type breakerStep struct {
+	name       string
+	probe      bool
+	out        *outcome
+	wantOutage bool
+	wantOpen   bool
+	wantDelay  time.Duration
+}
+
+// TestBreaker walks one breaker through its states. The steps share the
+// breaker, so they run in order.
 func TestBreaker(t *testing.T) {
 	var events []EventKind
 	r := &Relay{cfg: RelayConfig{Observer: ObserverFunc(func(_ context.Context, e Event) { events = append(events, e.Kind) })}}
 	fail := func(key string, c errClass) failure {
 		return failure{r: row{msg: Message{Key: key, ID: NewID()}}, class: c}
 	}
-	ctx := context.Background()
+	transient := func(keys ...string) []failure {
+		var fs []failure
+		for _, k := range keys {
+			fs = append(fs, fail(k, classTransient))
+		}
+		return fs
+	}
+	unavailable := func() []failure { return []failure{fail("a", classUnavailable)} }
+	steps := []breakerStep{
+		{"two failing keys without an ack are bad messages", false, &outcome{failures: transient("a", "b")}, false, false, 0},
+		{"three failing keys with an ack mean the destination works", false, &outcome{acked: []int64{1}, failures: transient("a", "b", "c")}, false, false, 0},
+		{"three unkeyed failures without an ack are an outage", false, &outcome{failures: transient("", "", "")}, true, true, breakerMinDelay},
+		{"a failed probe keeps it open and doubles the delay", true, &outcome{failures: transient("a")}, true, true, 2 * breakerMinDelay},
+	}
+	for d := 4 * breakerMinDelay; ; d *= 2 {
+		capped := min(d, breakerMaxDelay)
+		steps = append(steps, breakerStep{"a failed probe doubles the delay up to the cap", true, &outcome{failures: unavailable()}, true, true, capped})
+		if capped == breakerMaxDelay {
+			break
+		}
+	}
+	steps = append(steps,
+		breakerStep{"the delay stays at the cap", true, &outcome{failures: unavailable()}, true, true, breakerMaxDelay},
+		breakerStep{"a successful probe closes it", true, &outcome{acked: []int64{1}}, false, false, 0},
+		breakerStep{"Unavailable opens it at once, even with an ack", false, &outcome{acked: []int64{1}, failures: unavailable()}, true, true, breakerMinDelay},
+	)
 	b := &breaker{}
-
-	// Two failing keys and no ack: a bad-message pattern, not an outage.
-	if r.updateBreaker(ctx, b, false, &outcome{failures: []failure{fail("a", classTransient), fail("b", classTransient)}}) || b.open {
-		t.Fatal("two keys must not open the breaker")
-	}
-	// Three failing keys but one ack: the destination works.
-	if r.updateBreaker(ctx, b, false, &outcome{
-		acked:    []int64{1},
-		failures: []failure{fail("a", classTransient), fail("b", classTransient), fail("c", classTransient)},
-	}) || b.open {
-		t.Fatal("an ack must keep the breaker closed")
-	}
-	// Three unkeyed failures with no ack: outage.
-	if !r.updateBreaker(ctx, b, false, &outcome{failures: []failure{
-		fail("", classTransient),
-		fail("", classTransient), fail("", classTransient),
-	}}) || !b.open || b.delay != breakerMinDelay {
-		t.Fatalf("outage must open: %+v", b)
-	}
-	// A failed probe keeps it open and doubles the delay.
-	if !r.updateBreaker(ctx, b, true, &outcome{failures: []failure{fail("a", classTransient)}}) || b.delay != 2*breakerMinDelay {
-		t.Fatalf("failed probe: %+v", b)
-	}
-	for range 10 {
-		r.updateBreaker(ctx, b, true, &outcome{failures: []failure{fail("a", classUnavailable)}})
-	}
-	if b.delay != breakerMaxDelay {
-		t.Fatalf("delay must cap: %v", b.delay)
-	}
-	// A successful probe closes it.
-	if r.updateBreaker(ctx, b, true, &outcome{acked: []int64{1}}) || b.open {
-		t.Fatalf("ack must close: %+v", b)
-	}
-	// Unavailable opens at once.
-	if !r.updateBreaker(ctx, b, false, &outcome{acked: []int64{1}, failures: []failure{fail("a", classUnavailable)}}) || !b.open {
-		t.Fatal("Unavailable must open")
+	for i, st := range steps {
+		t.Run(fmt.Sprintf("%02d %s", i, st.name), func(t *testing.T) {
+			outage := r.updateBreaker(context.Background(), b, st.probe, st.out)
+			if outage != st.wantOutage || b.open != st.wantOpen || b.delay != st.wantDelay {
+				t.Fatalf("outage %v, breaker %+v; want outage %v, open %v, delay %v", outage, b, st.wantOutage, st.wantOpen, st.wantDelay)
+			}
+		})
 	}
 	want := []EventKind{EventBreakerOpened, EventBreakerClosed, EventBreakerOpened}
-	if len(events) != len(want) {
+	if !slices.Equal(events, want) {
 		t.Fatalf("events = %v, want %v", events, want)
-	}
-	for i := range want {
-		if events[i] != want[i] {
-			t.Fatalf("events = %v, want %v", events, want)
-		}
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 // this package on top of PostgreSQL; bench/ measures PostgreSQL alone. See
 // bench/README.md for how to run both and how to read the numbers.
 
+// benchPayload is the payload of every benchmark message: 256 zero bytes.
 var benchPayload = make([]byte, 256)
 
 // benchClients runs b.N transactions from n concurrent clients. ns/op is wall
@@ -37,6 +38,8 @@ func benchClients(b *testing.B, n int, tx func(ctx context.Context, rng *mrand.R
 	wg.Wait()
 }
 
+// enqueueTx returns a client step that enqueues perTx messages of one random
+// key, out of 10,000, in one transaction.
 func enqueueTx(o *Outbox, perTx int) func(context.Context, *mrand.Rand) error {
 	return func(ctx context.Context, rng *mrand.Rand) error {
 		k := "agg-" + strconv.Itoa(rng.IntN(10_000))
@@ -88,6 +91,8 @@ func BenchmarkRelayDrain(b *testing.B) {
 	}
 }
 
+// benchDrain enqueues b.N messages, then times one relay draining them with a
+// publisher that takes ack per message.
 func benchDrain(b *testing.B, ack time.Duration) {
 	o := newOutbox(b, Config{})
 	const perTx = 1000
@@ -130,6 +135,7 @@ func benchDrain(b *testing.B, ack time.Duration) {
 	stop()
 }
 
+// sleepCtx waits d and returns ctx.Err() if ctx ends first.
 func sleepCtx(ctx context.Context, d time.Duration) error {
 	if !sleep(ctx, d) {
 		return ctx.Err()

@@ -15,7 +15,8 @@ import (
 )
 
 // The order service changes its own table and appends the event in the same
-// transaction: the event exists if and only if the order does.
+// transaction: the event exists if and only if the order does. The key is the
+// order id, so all events of one order are published in commit order.
 func ExampleOutbox_Enqueue() {
 	ctx := context.Background()
 	pool, err := pgxpool.New(ctx, os.Getenv("DATABASE_URL"))
@@ -36,7 +37,7 @@ func ExampleOutbox_Enqueue() {
 			return txErr
 		}
 		return ob.Enqueue(ctx, tx, outboxpg.Message{
-			Key:     orderID, // per-key order: all events of this order, in commit order
+			Key:     orderID,
 			Type:    "order.created",
 			Payload: payload,
 		})
@@ -56,22 +57,26 @@ var (
 	errNoBroker = errors.New("no broker reachable")
 )
 
-// A Publisher classifies failures so the relay can tell a bad message from an
-// outage.
+// newPublisher classifies failures so the relay can tell a bad message from
+// an outage. A rejected record is Permanent: it becomes dead and its key waits
+// for an operator. An unreachable broker is Unavailable: delivery pauses and no
+// attempt is counted. Any other error is retried with backoff.
 func newPublisher(b broker) outboxpg.Publisher {
 	return outboxpg.PublisherFunc(func(ctx context.Context, d outboxpg.Delivery) error {
 		err := b.Send(ctx, d.Key, d.ID.String(), d.Headers, d.Payload)
 		switch {
 		case errors.Is(err, errRejected):
-			return outboxpg.Permanent(err) // dead now; the key waits for an operator
+			return outboxpg.Permanent(err)
 		case errors.Is(err, errNoBroker):
-			return outboxpg.Unavailable(err) // pause delivery, count no attempt
+			return outboxpg.Unavailable(err)
 		}
-		return err // nil, or retried with backoff
+		return err
 	})
 }
 
-// Every replica runs a relay; one leads at a time.
+// Every replica runs a relay; one leads at a time. Migrate runs here for
+// brevity; teams with their own migration tool apply [outboxpg.Outbox.SchemaSQL]
+// instead. Run returns nil when ctx is cancelled.
 func ExampleRelay_Run() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -82,22 +87,25 @@ func ExampleRelay_Run() {
 	defer pool.Close()
 
 	ob, _ := outboxpg.New(outboxpg.Config{})
-	if err = ob.Migrate(ctx, pool); err != nil { // or apply ob.SchemaSQL() with your migration tool
+	if err = ob.Migrate(ctx, pool); err != nil {
 		panic(err)
 	}
-	var b broker // your broker client
+	var b broker
 	relay, err := ob.NewRelay(pool, newPublisher(b), outboxpg.RelayConfig{
 		Logger: slog.Default(),
 	})
 	if err != nil {
 		panic(err)
 	}
-	if err = relay.Run(ctx); err != nil { // returns nil on shutdown
+	if err = relay.Run(ctx); err != nil {
 		panic(err)
 	}
 }
 
-// An operator inspects dead messages and decides per message.
+// An operator inspects dead messages, fixes the cause (a broker schema, a
+// consumer bug), and then requeues them: each is delivered again ahead of the
+// messages blocked behind it. A message that must never be delivered is
+// dropped with [outboxpg.Outbox.Discard] instead, and its key flows again.
 func ExampleOutbox_ListDead() {
 	ctx := context.Background()
 	pool, _ := pgxpool.New(ctx, os.Getenv("DATABASE_URL"))
@@ -110,9 +118,8 @@ func ExampleOutbox_ListDead() {
 	}
 	for _, d := range dead {
 		slog.Info("dead message", "id", d.ID, "key", d.Key, "error", d.LastError, "blocked_behind_it", d.Followers)
-		// After fixing the cause (a broker schema, a consumer bug):
-		//   ob.Requeue(ctx, pool, d.Key, d.ID)  // deliver it again, in order
-		// Or, if it must never be delivered:
-		//   ob.Discard(ctx, pool, d.Key, d.ID)  // drop it; the key flows again
+		if err := ob.Requeue(ctx, pool, d.Key, d.ID); err != nil {
+			panic(err)
+		}
 	}
 }

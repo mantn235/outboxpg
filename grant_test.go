@@ -29,6 +29,9 @@ func poolAs(t *testing.T, role string) *pgxpool.Pool {
 	return p
 }
 
+// TestLeastPrivilegeRoles runs everything under the roles GrantSQL prepares:
+// the producer role can enqueue and nothing else; the relay role runs the
+// whole relay, including its failure paths, and every operator call.
 func TestLeastPrivilegeRoles(t *testing.T) {
 	pool := needDB(t)
 	o := newOutbox(t, Config{})
@@ -58,7 +61,6 @@ func TestLeastPrivilegeRoles(t *testing.T) {
 	prod, rel := poolAs(t, producer), poolAs(t, relay)
 	ctx := t.Context()
 
-	// The producer can enqueue, and can do nothing else.
 	tx, err := prod.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -73,7 +75,6 @@ func TestLeastPrivilegeRoles(t *testing.T) {
 		t.Fatal("the producer role can delete messages")
 	}
 
-	// The relay role runs the whole relay, including failure paths.
 	var failed bool
 	rec := newRecorder(t, func(_ context.Context, d Delivery) error {
 		if d.Key == "b" && !failed {
@@ -94,7 +95,6 @@ func TestLeastPrivilegeRoles(t *testing.T) {
 		return rec.n() == 1 && count(t, o, "dead_at IS NOT NULL") == 1
 	})
 
-	// The relay role is also the operator role.
 	dead, err := o.ListDead(ctx, rel, 10)
 	if err != nil || len(dead) != 1 {
 		t.Fatalf("ListDead as relay role: %v %v", dead, err)

@@ -29,11 +29,14 @@ import (
 // lower version; the negative control removes the lock and requires the
 // checker to catch exactly that.
 
+// orderModel is the model-based ordering test: producers bump a per-key
+// version in agg and enqueue it, and truth records every committed version.
 type orderModel struct {
 	o    *Outbox
 	keys []string
 }
 
+// newOrderModel creates the agg and truth tables for keys keys.
 func newOrderModel(t *testing.T, keys int) *orderModel {
 	o := newOutbox(t, Config{})
 	m := &orderModel{o: o}
@@ -47,6 +50,10 @@ CREATE TABLE __S__.truth (id uuid PRIMARY KEY, key text NOT NULL, v int NOT NULL
 	}
 	return m
 }
+
+// rollbackOneIn makes one producer transaction in this many roll back, to
+// check that rolled-back messages are never delivered.
+const rollbackOneIn = 10
 
 // produce runs one producer transaction. With noLock it calls the enqueue
 // function without the per-key locks, which is the bug the control injects.
@@ -81,12 +88,13 @@ WITH u AS (
 INSERT INTO __S__.truth (id, key, v) SELECT $2::uuid, $1, v FROM u`), key, id.String()); err != nil {
 		return err
 	}
-	if rng.IntN(10) == 0 {
-		return tx.Rollback(ctx) // rolled-back messages must never be delivered
+	if rng.IntN(rollbackOneIn) == 0 {
+		return tx.Rollback(ctx)
 	}
 	return tx.Commit(ctx)
 }
 
+// truth returns the key and version of every committed message, by ID.
 func (m *orderModel) truth(t *testing.T) map[ID][2]any {
 	rows, err := testPool.Query(t.Context(), m.o.render("SELECT id::text, key, v FROM __S__.truth"))
 	if err != nil {
@@ -106,8 +114,10 @@ func (m *orderModel) truth(t *testing.T) map[ID][2]any {
 	return out
 }
 
-// check returns the ordering violations in ds and the committed messages that
-// were never delivered.
+// check returns the ordering violations in ds, the committed messages that
+// were never delivered, and the deliveries of messages that never committed.
+// A version at or below the highest seen for its key is a duplicate, which
+// at-least-once delivery allows.
 func check(truth map[ID][2]any, ds []Delivery) (violations []string, missing int, phantom int) {
 	maxSeen := map[string]int{}
 	delivered := map[ID]bool{}
@@ -120,7 +130,7 @@ func check(truth map[ID][2]any, ds []Delivery) (violations []string, missing int
 		key, v := tv[0].(string), tv[1].(int)
 		delivered[d.ID] = true
 		switch {
-		case v <= maxSeen[key]: // duplicate of an earlier version
+		case v <= maxSeen[key]:
 		case v == maxSeen[key]+1:
 			maxSeen[key] = v
 		default:
@@ -143,6 +153,9 @@ func isRetryable(err error) bool {
 	return errors.As(err, &pgErr) && (pgErr.Code == "40001" || pgErr.Code == "40P01")
 }
 
+// runProducers runs n producers for d and returns how many transactions they
+// attempted. Serialization failures and deadlocks are retried, as an
+// application would.
 func runProducers(t *testing.T, m *orderModel, n int, d time.Duration, noLock bool, iso pgx.TxIsoLevel) int64 {
 	ctx, cancel := context.WithTimeout(t.Context(), d)
 	defer cancel()
@@ -165,6 +178,8 @@ func runProducers(t *testing.T, m *orderModel, n int, d time.Duration, noLock bo
 	return made.Load()
 }
 
+// orderDuration is how long the ordering test produces: OUTBOXPG_ORDER_SECONDS
+// if set, else 1s with -short and 3s without.
 func orderDuration() time.Duration {
 	if s := os.Getenv("OUTBOXPG_ORDER_SECONDS"); s != "" {
 		if n, err := strconv.Atoi(s); err == nil && n > 0 {
@@ -176,6 +191,16 @@ func orderDuration() time.Duration {
 	}
 	return 3 * time.Second
 }
+
+// Chaos publisher failure rates, per thousand publishes.
+const (
+	chaosTransientPermille = 100
+	chaosThrottledPermille = 30
+)
+
+// settleTime lets a COMMIT that was already sent when a producer's context
+// expired land on the server, before the truth table is read.
+const settleTime = 500 * time.Millisecond
 
 // TestOrderingUnderChaos runs producers against two relays whose shared
 // publisher fails, throttles and slows down at random and has short outages,
@@ -198,9 +223,9 @@ func TestOrderingUnderChaos(t *testing.T) {
 		switch {
 		case down.Load():
 			return Unavailable(errors.New("chaos: outage"))
-		case x < 100: // 10%
+		case x < chaosTransientPermille:
 			return errors.New("chaos: transient")
-		case x < 130: // 3%
+		case x < chaosTransientPermille+chaosThrottledPermille:
 			return RetryAfter(errors.New("chaos: throttled"), 5*time.Millisecond)
 		}
 		return nil
@@ -233,9 +258,7 @@ func TestOrderingUnderChaos(t *testing.T) {
 	}()
 	made := runProducers(t, m, 8, orderDuration(), false, pgx.ReadCommitted)
 	stopResign()
-	// A COMMIT already sent when a producer's context expired can still land
-	// on the server. Let those settle; read the truth only after the drain.
-	time.Sleep(500 * time.Millisecond)
+	time.Sleep(settleTime)
 	drainStart := time.Now()
 	deadline := drainStart.Add(2 * time.Minute)
 	for count(t, m.o, "true") > 0 {
@@ -263,15 +286,16 @@ func TestOrderingUnderChaos(t *testing.T) {
 // TestOrderingCheckerCatchesMissingLock is the negative control: the same
 // workload without the per-key lock must produce violations the checker
 // reports. If it did not, a green TestOrderingUnderChaos would prove nothing.
+// The relay polls slowly, so most rows of a key are visible together, as in a
+// backlog.
 func TestOrderingCheckerCatchesMissingLock(t *testing.T) {
 	m := newOrderModel(t, 2)
 	rec := newRecorder(t, nil)
 	cfg := fastRelay(nil)
-	// Poll slowly so most rows of a key are visible together, as in a backlog.
 	cfg.PollInterval, cfg.IdleInterval = 200*time.Millisecond, 200*time.Millisecond
 	runRelay(t, newRelay(t, m.o, rec, cfg))
 	runProducers(t, m, 16, orderDuration(), true, pgx.ReadCommitted)
-	time.Sleep(500 * time.Millisecond)
+	time.Sleep(settleTime)
 	waitFor(t, 30*time.Second, "outbox drained", func() bool { return count(t, m.o, "true") == 0 })
 	truth := m.truth(t)
 	violations, _, _ := check(truth, rec.deliveries())
@@ -293,7 +317,7 @@ func TestOrderingIsolationLevels(t *testing.T) {
 			rec := newRecorder(t, nil)
 			runRelay(t, newRelay(t, m.o, rec, fastRelay(nil)))
 			runProducers(t, m, 8, orderDuration()/2, false, iso)
-			time.Sleep(500 * time.Millisecond)
+			time.Sleep(settleTime)
 			waitFor(t, 60*time.Second, "outbox drained", func() bool { return count(t, m.o, "true") == 0 })
 			truth := m.truth(t)
 			violations, missing, phantom := check(truth, rec.deliveries())
@@ -308,6 +332,8 @@ func TestOrderingIsolationLevels(t *testing.T) {
 	}
 }
 
+// TestCheckerUnit checks the checker itself on hand-built histories, so a
+// passing ordering test cannot come from a checker that sees nothing.
 func TestCheckerUnit(t *testing.T) {
 	a, b, c := NewID(), NewID(), NewID()
 	truth := map[ID][2]any{a: {"k", 1}, b: {"k", 2}, c: {"k", 3}}
