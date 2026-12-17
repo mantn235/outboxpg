@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-18
+
 ### Added
 
 - Schema version 2. `enqueue()` locks keys in the `LockClass` recorded when `Migrate` ran, so producers with different `Config.LockClass` no longer miss each other's locks and publish a key out of order. Its `lock_class` argument is ignored but kept, so v0.1.x producers still work.
@@ -43,6 +45,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `GrantSQL` for least-privilege producer and relay roles.
 - The `enqueue()` function runs with `search_path = pg_catalog, pg_temp`, so a caller's `search_path` cannot change what it resolves.
 
-[Unreleased]: https://github.com/mantn235/outboxpg/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/mantn235/outboxpg/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/mantn235/outboxpg/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/mantn235/outboxpg/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/mantn235/outboxpg/releases/tag/v0.1.0
