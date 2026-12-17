@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-18
+
 ### Changed
 
 - Documented that every producer of a schema must use the same `Config.LockClass`. A mismatch is not detected and can publish a key out of order.
@@ -22,5 +24,6 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `GrantSQL` for least-privilege producer and relay roles.
 - The `enqueue()` function runs with `search_path = pg_catalog, pg_temp`, so a caller's `search_path` cannot change what it resolves.
 
-[Unreleased]: https://github.com/mantn235/outboxpg/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/mantn235/outboxpg/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/mantn235/outboxpg/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/mantn235/outboxpg/releases/tag/v0.1.0
