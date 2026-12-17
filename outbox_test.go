@@ -311,8 +311,8 @@ func TestEnqueuePinsSearchPath(t *testing.T) {
 		t.Fatalf("proconfig = %q, want %q", config, want)
 	}
 	err = pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(t.Context(), "SET LOCAL search_path = "+o.qschema+", pg_catalog"); err != nil {
-			return err
+		if _, execErr := tx.Exec(t.Context(), "SET LOCAL search_path = "+o.qschema+", pg_catalog"); execErr != nil {
+			return execErr
 		}
 		return o.Enqueue(t.Context(), tx, msg("k", "p"))
 	})
