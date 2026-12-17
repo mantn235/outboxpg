@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -88,28 +89,109 @@ END
 $fn$;
 `
 
-// SchemaSQL returns the DDL for the configured schema, for teams that apply
-// migrations with their own tool (goose, atlas, golang-migrate). It creates
-// the schema and records version 1. Run it once, inside one transaction.
-func (o *Outbox) SchemaSQL() string {
-	return "CREATE SCHEMA IF NOT EXISTS " + o.qschema + ";\n" +
-		o.render(`CREATE TABLE IF NOT EXISTS __S__.schema_version (
+// migration is one schema version. sql creates it from the previous version
+// and records its row in schema_version; __S__ stands for the quoted schema.
+// minReader is the lowest build schema version that still runs correctly on
+// a database at this version (docs/DESIGN.md §9.1). The text of a released
+// migration never changes.
+type migration struct {
+	version   int
+	minReader int
+	sql       string
+}
+
+// migrations lists every schema version in order. The last one is
+// schemaVersion.
+var migrations = []migration{
+	{version: 1, minReader: 1, sql: migrationV1 + "INSERT INTO __S__.schema_version (version) VALUES (1);\n"},
+}
+
+// sqlBootstrap creates the schema and the version table, which every
+// migration relies on. It is safe to run on a database at any version.
+const sqlBootstrap = `CREATE SCHEMA IF NOT EXISTS __S__;
+CREATE TABLE IF NOT EXISTS __S__.schema_version (
   version    integer PRIMARY KEY,
   applied_at timestamptz NOT NULL DEFAULT now()
-);`) + "\n" + o.render(migrationV1) +
-		o.render("INSERT INTO __S__.schema_version (version) VALUES (1);\n")
+);
+`
+
+// SchemaSQL returns the DDL that installs the latest schema version, for
+// teams that apply migrations with their own tool (goose, atlas,
+// golang-migrate). Run it once, inside one transaction, on a database without
+// the outbox. To upgrade an existing outbox with such a tool, apply
+// MigrationSQL for each newer version instead.
+func (o *Outbox) SchemaSQL() string {
+	var b strings.Builder
+	b.WriteString(o.render(sqlBootstrap))
+	for _, m := range migrations {
+		b.WriteString(o.render(m.sql))
+	}
+	return b.String()
+}
+
+// MigrationSQL returns the DDL that takes the outbox from version-1 to
+// version, and records version, for migration tools. MigrationSQL(1) creates
+// the schema. Apply each version once, in order, inside one transaction.
+// Migrate does the same steps itself.
+func (o *Outbox) MigrationSQL(version int) (string, error) {
+	for _, m := range migrations {
+		if m.version != version {
+			continue
+		}
+		if version == 1 {
+			return o.render(sqlBootstrap + m.sql), nil
+		}
+		return o.render(m.sql), nil
+	}
+	return "", fmt.Errorf("%w: this build has no migration %d (it knows 1 to %d)", ErrSchemaVersion, version, schemaVersion)
 }
 
 // render puts the quoted schema in place of every __S__ in sql.
 func (o *Outbox) render(sql string) string { return strings.ReplaceAll(sql, "__S__", o.qschema) }
 
-// Migrate creates or upgrades the schema. It is explicit and idempotent, and
-// concurrent callers are serialised by an advisory lock, so it is safe to run
-// from several replicas at once. It never runs implicitly.
+// migrateLockClass is the advisory lock class of Migrate, "obpm" in ASCII.
+// Migrate locks (migrateLockClass, hash of the schema name), so callers for
+// one schema exclude each other whatever their Config.LockClass, and never
+// wait for a producer's key lock.
+const migrateLockClass int32 = 0x6f62706d
+
+// migrateLockTimeout bounds each wait of a migration for a table lock. A
+// statement that alters a table in use waits for every transaction on it, and
+// while it waits, every new statement on that table queues behind it; a short
+// timeout with retries keeps a migration from stalling producers.
+const migrateLockTimeout = "2s"
+
+// migrateAttempts bounds the attempts of Migrate.
+const migrateAttempts = 10
+
+// Migrate creates or upgrades the schema to the latest version this build
+// knows. It is explicit and idempotent, and concurrent callers for one schema
+// are serialised by an advisory lock, so it is safe to run from several
+// replicas at once. It never runs implicitly. All pending versions are applied
+// in one transaction. When a table lock is not granted within a short timeout,
+// or another caller created the same objects first, it retries in a new
+// transaction. On a database at a newer version that this build can still run
+// on (docs/DESIGN.md §9.1), it does nothing; on one it cannot run on, it
+// returns ErrSchemaVersion.
 func (o *Outbox) Migrate(ctx context.Context, db DB) error {
+	return o.migrateWith(ctx, db, migrations)
+}
+
+// migrateWith is Migrate with an explicit migration list, for tests.
+func (o *Outbox) migrateWith(ctx context.Context, db DB, ms []migration) error {
 	var err error
-	for range 5 {
-		if err = o.migrate(ctx, db); !isDuplicate(err) {
+	for attempt := 1; attempt <= migrateAttempts; attempt++ {
+		err = o.migrate(ctx, db, ms)
+		switch {
+		case err == nil:
+			return nil
+		case isDuplicate(err):
+			continue
+		case isLockWait(err):
+			if !sleep(ctx, time.Duration(min(attempt, 5))*500*time.Millisecond) {
+				return err
+			}
+		default:
 			return err
 		}
 	}
@@ -129,71 +211,105 @@ func isDuplicate(err error) bool {
 	return ok && duplicateCodes[pgErr.Code]
 }
 
+// isLockWait reports whether err is a lock wait that Migrate gave up on
+// (lock_not_available, from lock_timeout) or a deadlock with another session
+// (deadlock_detected). Both are worth another attempt.
+func isLockWait(err error) bool {
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	return ok && (pgErr.Code == "55P03" || pgErr.Code == "40P01")
+}
+
 // migrate runs one attempt of Migrate in one transaction.
-func (o *Outbox) migrate(ctx context.Context, db DB) error {
+func (o *Outbox) migrate(ctx context.Context, db DB, ms []migration) error {
 	tx, err := beginner(db).Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("outboxpg: migrate: %w", err)
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
 
-	steps := []string{
-		"SELECT pg_catalog.pg_advisory_xact_lock($1::int4, 0)",
-		"CREATE SCHEMA IF NOT EXISTS " + o.qschema,
-		o.render(`CREATE TABLE IF NOT EXISTS __S__.schema_version (
-  version    integer PRIMARY KEY,
-  applied_at timestamptz NOT NULL DEFAULT now())`),
-	}
-	for i, s := range steps {
-		var args []any
-		if i == 0 {
-			args = []any{o.lockClass}
-		}
-		if _, err := tx.Exec(ctx, s, args...); err != nil {
-			return fmt.Errorf("outboxpg: migrate: %w", err)
-		}
-	}
-	var current int
-	if err := tx.QueryRow(ctx, o.render("SELECT coalesce(max(version), 0) FROM __S__.schema_version")).Scan(&current); err != nil {
+	if _, err = tx.Exec(ctx, "SELECT pg_catalog.pg_advisory_xact_lock($1::int4, $2::int4)", migrateLockClass, lockHash(o.schema)); err != nil {
 		return fmt.Errorf("outboxpg: migrate: %w", err)
 	}
-	switch {
-	case current == schemaVersion:
-		return nil
-	case current > schemaVersion:
-		return fmt.Errorf("%w: database has %d, this build knows %d", ErrSchemaVersion, current, schemaVersion)
+	if _, err = tx.Exec(ctx, "SET LOCAL lock_timeout = '"+migrateLockTimeout+"'"); err != nil {
+		return fmt.Errorf("outboxpg: migrate: %w", err)
 	}
-	if _, err := tx.Exec(ctx, o.render(migrationV1)); err != nil {
-		return fmt.Errorf("outboxpg: migrate to v1: %w", err)
+	if _, err = tx.Exec(ctx, o.render(sqlBootstrap)); err != nil {
+		return fmt.Errorf("outboxpg: migrate: %w", err)
 	}
-	if _, err := tx.Exec(ctx, o.render("INSERT INTO __S__.schema_version (version) VALUES (1)")); err != nil {
-		return fmt.Errorf("outboxpg: migrate to v1: %w", err)
+	known := ms[len(ms)-1].version
+	st, err := o.readSchemaState(ctx, tx)
+	if err != nil {
+		return fmt.Errorf("outboxpg: migrate: %w", err)
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if st.version >= known {
+		return compatible(st, known)
+	}
+	for _, m := range ms {
+		if m.version <= st.version {
+			continue
+		}
+		if _, err = tx.Exec(ctx, o.render(m.sql)); err != nil {
+			return fmt.Errorf("outboxpg: migrate to v%d: %w", m.version, err)
+		}
+	}
+	if err = tx.Commit(ctx); err != nil {
 		return fmt.Errorf("outboxpg: migrate commit: %w", err)
 	}
 	return nil
 }
 
-// checkSchema verifies that the database has exactly the version this build
-// uses. Unknown versions are fatal for the relay.
-func (o *Outbox) checkSchema(ctx context.Context, db DB) error {
-	var v *int
-	err := db.QueryRow(ctx, o.render("SELECT max(version) FROM __S__.schema_version")).Scan(&v)
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && (pgErr.Code == "42P01" || pgErr.Code == "3F000") {
-		return ErrNotMigrated
+// schemaState is the newest row of schema_version. version is 0 when the
+// table is empty.
+type schemaState struct {
+	version   int
+	minReader int
+}
+
+// sqlSchemaState reads the newest version and its min_reader. Version 1 has
+// no min_reader column, so the row is read through to_jsonb, and a missing
+// column counts as the version itself.
+const sqlSchemaState = `SELECT s.version, coalesce((to_jsonb(s) ->> 'min_reader')::int, s.version)
+  FROM __S__.schema_version s ORDER BY s.version DESC LIMIT 1`
+
+// readSchemaState reads the schema state. A missing schema or version table
+// is ErrNotMigrated.
+func (o *Outbox) readSchemaState(ctx context.Context, db DB) (schemaState, error) {
+	var st schemaState
+	err := db.QueryRow(ctx, o.render(sqlSchemaState)).Scan(&st.version, &st.minReader)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return schemaState{}, nil
 	}
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && (pgErr.Code == "42P01" || pgErr.Code == "3F000") {
+		return schemaState{}, ErrNotMigrated
+	}
+	return st, err
+}
+
+// compatible decides whether a build that knows version known can run on a
+// database in state st (docs/DESIGN.md §9.1).
+func compatible(st schemaState, known int) error {
+	switch {
+	case st.version == 0:
+		return ErrNotMigrated
+	case st.version < known:
+		return fmt.Errorf("%w: database has version %d, this build needs %d: run Migrate", ErrNotMigrated, st.version, known)
+	case st.version == known, st.minReader <= known:
+		return nil
+	default:
+		return fmt.Errorf("%w: database has version %d, which needs a build of version %d or newer; this build knows %d",
+			ErrSchemaVersion, st.version, st.minReader, known)
+	}
+}
+
+// checkSchema verifies that this build can run on the database: it is
+// migrated at least to schemaVersion, and a newer version still accepts this
+// build. The relay and the operator functions call it.
+func (o *Outbox) checkSchema(ctx context.Context, db DB) error {
+	st, err := o.readSchemaState(ctx, db)
 	if err != nil {
 		return err
 	}
-	if v == nil {
-		return ErrNotMigrated
-	}
-	if *v != schemaVersion {
-		return fmt.Errorf("%w: database has %d, this build knows %d", ErrSchemaVersion, *v, schemaVersion)
-	}
-	return nil
+	return compatible(st, schemaVersion)
 }
 
 // DB is the subset of *pgxpool.Pool, *pgx.Conn and pgx.Tx that operator and

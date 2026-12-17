@@ -75,6 +75,19 @@ func TestLeastPrivilegeRoles(t *testing.T) {
 		t.Fatal("the producer role can delete messages")
 	}
 
+	// A relay run with the producer role lacks its privileges: Run must
+	// return the permission error instead of retrying it forever.
+	wrong, err := o.NewRelay(prod, newRecorder(t, nil), fastRelay(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancelRun := context.WithTimeout(ctx, 10*time.Second)
+	err = wrong.Run(runCtx)
+	cancelRun()
+	if !isPermissionDenied(err) {
+		t.Fatalf("Run with the producer role: %v, want a permission error", err)
+	}
+
 	var failed bool
 	rec := newRecorder(t, func(_ context.Context, d Delivery) error {
 		if d.Key == "b" && !failed {

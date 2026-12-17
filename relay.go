@@ -207,7 +207,9 @@ var errLeaseLost = errors.New("outboxpg: lease lost")
 // Run elects a leader and relays until ctx is cancelled, then returns nil.
 // Transient database and destination errors are observed, backed off and
 // retried; they never end Run. Run returns an error only when retrying cannot
-// help: the schema is not migrated, or has a version this build does not know.
+// help: the schema is not migrated far enough for this build (ErrNotMigrated),
+// it has a newer version this build cannot run on (ErrSchemaVersion), or the
+// relay's role lacks a privilege (a *pgconn.PgError with code 42501).
 func (r *Relay) Run(ctx context.Context) error {
 	if !r.runMu.CompareAndSwap(false, true) {
 		return ErrRelayRunning
@@ -223,7 +225,7 @@ func (r *Relay) Run(ctx context.Context) error {
 		if err == nil {
 			break
 		}
-		if errors.Is(err, ErrNotMigrated) || errors.Is(err, ErrSchemaVersion) {
+		if errors.Is(err, ErrNotMigrated) || errors.Is(err, ErrSchemaVersion) || isPermissionDenied(err) {
 			return err
 		}
 		r.emit(ctx, Event{Kind: EventError, Err: err})

@@ -15,11 +15,14 @@ var (
 	ErrInvalidMessage = errors.New("outboxpg: invalid message")
 	// ErrNilTx reports a nil transaction passed to Enqueue.
 	ErrNilTx = errors.New("outboxpg: transaction is nil")
-	// ErrNotMigrated reports a schema that Migrate has not created yet.
-	// Relay.Run returns it, and Enqueue and the operator functions wrap it
-	// when PostgreSQL reports the schema or its tables missing.
+	// ErrNotMigrated reports a schema that Migrate has not created yet, or
+	// not upgraded to the version this build needs. Relay.Run and the
+	// operator functions, which check the version first, return it; Enqueue,
+	// which does not, wraps it when PostgreSQL reports the schema, a table or
+	// the enqueue function missing.
 	ErrNotMigrated = errors.New("outboxpg: schema is not migrated")
-	// ErrSchemaVersion reports a schema version this build does not know.
+	// ErrSchemaVersion reports a schema version this build cannot run on: a
+	// newer version that requires a newer build (docs/DESIGN.md §9.1).
 	ErrSchemaVersion = errors.New("outboxpg: unsupported schema version")
 	// ErrNotDead reports that Requeue or Discard found no matching dead message.
 	ErrNotDead = errors.New("outboxpg: no such dead message")
@@ -94,6 +97,14 @@ func classify(err error) (errClass, time.Duration) {
 // its tables, or its enqueue function does not exist. The statements are
 // static and tested, so these codes do not come from a mistyped query.
 var missingCodes = map[string]bool{"3F000": true, "42P01": true, "42883": true}
+
+// isPermissionDenied reports whether err is PostgreSQL's
+// insufficient_privilege. Relay.Run treats it as fatal: retrying cannot fix
+// missing grants, and retrying forever would look like an outage.
+func isPermissionDenied(err error) bool {
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	return ok && pgErr.Code == "42501"
+}
 
 // dbError wraps err, the failure of operation op. An error that says the
 // schema or a table is missing also wraps ErrNotMigrated, so callers can test

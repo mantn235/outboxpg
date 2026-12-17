@@ -307,3 +307,26 @@ func TestRelayHooksRecoverPanics(t *testing.T) {
 		t.Fatal("panic must become an error")
 	}
 }
+
+// TestCompatible checks the decision table of docs/DESIGN.md §9.1 for a
+// build that knows version 2.
+func TestCompatible(t *testing.T) {
+	cases := []struct {
+		st   schemaState
+		want error
+	}{
+		{schemaState{0, 0}, ErrNotMigrated},
+		{schemaState{1, 1}, ErrNotMigrated},
+		{schemaState{2, 1}, nil},
+		{schemaState{2, 2}, nil},
+		{schemaState{3, 2}, nil},
+		{schemaState{3, 1}, nil},
+		{schemaState{3, 3}, ErrSchemaVersion},
+	}
+	for _, c := range cases {
+		err := compatible(c.st, 2)
+		if (c.want == nil) != (err == nil) || (c.want != nil && !errors.Is(err, c.want)) {
+			t.Errorf("compatible(%+v, 2) = %v, want %v", c.st, err, c.want)
+		}
+	}
+}
