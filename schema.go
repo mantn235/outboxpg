@@ -434,12 +434,15 @@ func (noBegin) Begin(context.Context) (pgx.Tx, error) {
 func (o *Outbox) GrantSQL(producer, relay string) string {
 	p := pgx.Identifier{producer}.Sanitize()
 	r := pgx.Identifier{relay}.Sanitize()
-	return o.render(strings.Join([]string{
-		"GRANT USAGE ON SCHEMA __S__ TO " + p + ", " + r,
-		"GRANT EXECUTE ON FUNCTION __S__.enqueue(int4, int4[], text[], text[], text[], text[], bytea[]) TO " + p,
-		"GRANT SELECT, UPDATE, DELETE ON __S__.messages TO " + r,
-		"GRANT SELECT, INSERT, DELETE ON __S__.holds, __S__.delays TO " + r,
-		"GRANT SELECT, INSERT, UPDATE ON __S__.leader TO " + r,
-		"GRANT SELECT ON __S__.schema_version TO " + r,
-	}, ";\n") + ";\n")
+	// Render each statement before appending the quoted role names, so a role
+	// name that contains a placeholder such as __S__ stays a quoted identifier.
+	grant := func(sql string, roles ...string) string {
+		return o.render(sql) + " TO " + strings.Join(roles, ", ") + ";\n"
+	}
+	return grant("GRANT USAGE ON SCHEMA __S__", p, r) +
+		grant("GRANT EXECUTE ON FUNCTION __S__.enqueue(int4, int4[], text[], text[], text[], text[], bytea[])", p) +
+		grant("GRANT SELECT, UPDATE, DELETE ON __S__.messages", r) +
+		grant("GRANT SELECT, INSERT, DELETE ON __S__.holds, __S__.delays", r) +
+		grant("GRANT SELECT, INSERT, UPDATE ON __S__.leader", r) +
+		grant("GRANT SELECT ON __S__.schema_version", r)
 }
