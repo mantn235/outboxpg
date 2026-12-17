@@ -6,11 +6,14 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 
+- Schema version 2. `enqueue()` locks keys in the `LockClass` recorded when `Migrate` ran, so producers with different `Config.LockClass` no longer miss each other's locks and publish a key out of order. Its `lock_class` argument is ignored but kept, so v0.1.x producers still work.
+- The relay re-checks the schema version when it acquires the lease and on every renewal, at no extra round trip. A migration to a version this build cannot run on cancels in-flight publishes, releases the lease, and ends `Run` with `ErrSchemaVersion`.
 - `Outbox.MigrationSQL(v)` returns the step from schema version v−1 to v, for upgrades with goose, atlas or golang-migrate.
 - A build runs on a newer schema version when that version's `min_reader` admits it (docs/DESIGN.md §9.1). `Migrate` then does nothing, instead of returning `ErrSchemaVersion`.
 
 ### Changed
 
+- **Breaking:** schema version 2 makes `enqueue()` `SECURITY DEFINER`, revokes `INSERT` on `messages` from every role but the schema owner, and revokes `EXECUTE` on `enqueue()` from `PUBLIC`. Direct inserts into `messages` fail; `Enqueue` is the only way in. The schema owner must not be a superuser. `GrantSQL` no longer grants the producer `INSERT` or the sequence. See README, Upgrading.
 - `Migrate` sets a 2 s `lock_timeout` and retries lock timeouts and deadlocks, so a migration that alters a table in use cannot stall producers for longer than that.
 - `Migrate` serialises on a lock of its own per schema, no longer on (`LockClass`, 0).
 - The operator functions (`ListDead`, `Requeue`, `Discard`, `ForceResign`, `Stats`) check the schema version first, at the cost of one round trip, and return `ErrNotMigrated` or `ErrSchemaVersion`.

@@ -143,7 +143,7 @@ Use the aggregate id. `Enqueue` takes a transaction-scoped advisory lock per dis
 | Deliver again, in order | `ob.Requeue(ctx, pool, key, id)` |
 | Drop for good | `ob.Discard(ctx, pool, key, id)`: the only way a message leaves without being published. |
 | Unstick a leader | `ob.ForceResign(ctx, pool)`: the leader stops within `LeaseRenew`; a new one starts within `LeaseTTL`. |
-| Least-privilege roles | `ob.GrantSQL("app_producer", "app_relay")` returns the GRANTs: the producer may only append; the relay role runs the relay and the operator calls. Neither needs to own the schema. |
+| Least-privilege roles | `ob.GrantSQL("app_producer", "app_relay")` returns the GRANTs: the producer may only call `enqueue()`; the relay role runs the relay and the operator calls. Neither needs to own the schema. Run it as the owner, which must not be a superuser, after each `Migrate` that changes the version. |
 | Metrics, tracing and logs | `RelayConfig.Observer` receives an `Event` per publish, failure, dead message, pass, leadership change and breaker change. Events never carry payloads or headers. It is the only hook: log from it ([example](example_test.go)). |
 
 Defaults: poll 250 ms, backing off to 1 s when idle; read window 1,000 rows or 32 MiB; 64 keys in flight; 20 attempts with jittered exponential backoff (100 ms up to 30 s); lease 10 s, renewed every 3 s; 10 s shutdown grace.
@@ -170,7 +170,7 @@ Throughput per key is bounded by 1 / broker ack latency, because each message wa
 - **REPEATABLE READ and SERIALIZABLE:** a transaction that waited on another's key lock may fail with a serialization error when it then touches the rows that transaction changed. That is normal for those levels; retry as you already do.
 - **Duplicates on failover are bounded by one read window, not by the publishes in flight.** Acknowledged rows are deleted at the end of each pass, in one statement, so a leader that crashes mid-pass leaves them to be published again. Measured: 112–124 duplicates when a leader with 800 pending messages was killed with `kill -9`. A smaller `ReadWindow` lowers the bound and costs throughput.
 - **`Wake` is local.** It starts a pass only in the relay of the same process. With several replicas, an event committed on a standby replica after an idle period waits for the leader's next poll: measured 4.5–4.8 s with a 5 s `IdleInterval`, and 0.5–0.8 s with the 1 s default.
-- **`LockClass` must match across producers.** Every process that enqueues into one schema must use the same `Config.LockClass`; leave it at the default unless another component already uses that class. The value is not stored in the database, so a mismatch is not detected: transactions with different classes do not wait for each other, and a key can be published out of order. The relay does not use it for delivery. To change it, stop every producer of the schema first.
+- **`LockClass` is fixed when the schema reaches version 2.** `Migrate` records the class of the `Outbox` that runs it, and producers' own `Config.LockClass` is ignored from then on; run that `Migrate` with the class your producers used. Changing the class later is not supported. On a schema still at version 1 (v0.1.x), every producer must use the same `LockClass`, or a key can be published out of order.
 - **Not yet verified:** PgBouncer transaction mode, and a soak test with real brokers.
 
 ## Compatibility
@@ -179,6 +179,18 @@ Throughput per key is bounded by 1 / broker ack latency, because each message wa
 - **PostgreSQL:** 15–19 (the supported majors as of 2026-12-17).
 - **Drivers:** pgx v5 for the relay; pgx or `database/sql` with the pgx stdlib driver for `Enqueue`.
 - **Other:** no extensions, no superuser; one schema of tables.
+
+## Upgrading
+
+Each build knows a schema version, and runs on a database at that version, or at a newer one that still admits it (`min_reader`, [DESIGN §9.1](docs/DESIGN.md#91-compatibility-between-builds-and-schema-versions)). Run `Migrate` (or apply `MigrationSQL(v)` with your tool) before rolling out a build that needs a newer version, as the schema owner, then run `GrantSQL` again.
+
+**From v0.1.x (schema 1) to v0.2 (schema 2).** Schema 2 admits v0.1.x code, so no ordered deploy is needed:
+
+1. Run `Migrate` of v0.2 with the same `Config.LockClass` your producers use (the default, unless you changed it). It records that class in `enqueue()`, makes `enqueue()` a `SECURITY DEFINER` function, and revokes `INSERT` on `messages` from every role but the owner. Check that the owner is not a superuser.
+2. Run `GrantSQL` of v0.2. The producer no longer needs `INSERT` or the sequence.
+3. Roll out v0.2. A v0.1.x replica keeps working until it is replaced, but refuses to start again on schema 2, so replace rather than restart it.
+
+Anything that inserted into `messages` directly, instead of through `Enqueue`, stops working at step 1. That is intended: such inserts skipped the per-key lock.
 
 ## Design
 

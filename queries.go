@@ -44,20 +44,31 @@ func withGuard(sql, holder, term string) string {
 // sqlEnqueue calls the enqueue function that Migrate creates; see migrationV1.
 const sqlEnqueue = `SELECT __S__.enqueue($1, $2, $3, $4, $5, $6, $7)`
 
+// sqlLeaseSchemaState is appended to the RETURNING lists of sqlAcquire and
+// sqlRenew: the newest schema version and its min_reader, read as
+// sqlSchemaState does, so the leader re-checks the schema at no extra round
+// trip (docs/DESIGN.md §9.1).
+const sqlLeaseSchemaState = `(SELECT s.version FROM __S__.schema_version s ORDER BY s.version DESC LIMIT 1),
+          (SELECT coalesce((to_jsonb(s) ->> 'min_reader')::int, s.version)
+             FROM __S__.schema_version s ORDER BY s.version DESC LIMIT 1)`
+
 // sqlAcquire takes the lease only when it is free or expired, and gives a new
-// holder a higher term. $1 is the holder, $2 the TTL in microseconds.
+// holder a higher term. $1 is the holder, $2 the TTL in microseconds. It
+// returns the term and the schema state.
 const sqlAcquire = `INSERT INTO __S__.leader AS l (name, holder, term, expires_at)
 VALUES ('relay', $1, 1, now() + $2::bigint * interval '1 microsecond')
 ON CONFLICT (name) DO UPDATE
    SET holder = EXCLUDED.holder, term = l.term + 1, expires_at = EXCLUDED.expires_at
  WHERE l.expires_at <= now()
-RETURNING term`
+RETURNING term, ` + sqlLeaseSchemaState
 
 // sqlRenew extends the lease of holder $1 with term $2 by TTL $3 (in
-// microseconds). GREATEST keeps a late duplicate from moving expiry back.
+// microseconds). GREATEST keeps a late duplicate from moving expiry back. It
+// returns the schema state, and no row when the lease is lost.
 const sqlRenew = `UPDATE __S__.leader
    SET expires_at = GREATEST(expires_at, now() + $3::bigint * interval '1 microsecond')
- WHERE name = 'relay' AND holder = $1 AND term = $2 AND expires_at > now()`
+ WHERE name = 'relay' AND holder = $1 AND term = $2 AND expires_at > now()
+RETURNING ` + sqlLeaseSchemaState
 
 // sqlRelease ends the lease of holder $1 with term $2 at once, so a standby
 // takes over at its next attempt.

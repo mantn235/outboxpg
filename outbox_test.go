@@ -44,7 +44,7 @@ func TestMigrateIdempotentAndConcurrent(t *testing.T) {
 	if err := o.checkSchema(t.Context(), pool); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(t.Context(), o.render("INSERT INTO __S__.schema_version (version) VALUES (99)")); err != nil {
+	if _, err := pool.Exec(t.Context(), o.render("INSERT INTO __S__.schema_version (version, min_reader) VALUES (99, 99)")); err != nil {
 		t.Fatal(err)
 	}
 	if err := o.Migrate(t.Context(), pool); !errors.Is(err, ErrSchemaVersion) {
@@ -126,6 +126,36 @@ func TestInstallPathsMatch(t *testing.T) {
 	}
 	if _, err := migrated.MigrationSQL(schemaVersion + 1); !errors.Is(err, ErrSchemaVersion) {
 		t.Fatalf("MigrationSQL(unknown) = %v, want ErrSchemaVersion", err)
+	}
+}
+
+// TestUpgradeFromV1 migrates a schema created at version 1, with messages
+// already in it, to the latest version. The result must match a fresh
+// install, keep the messages, and lock every key in the recorded class.
+func TestUpgradeFromV1(t *testing.T) {
+	pool := needDB(t)
+	fresh := newOutbox(t, Config{})
+	old, err := New(Config{Schema: randomSchema()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+old.qschema+" CASCADE") })
+	if err := old.migrateWith(t.Context(), pool, migrations[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := old.readSchemaState(t.Context(), pool); err != nil || st.version != 1 {
+		t.Fatalf("before upgrade: %+v %v", st, err)
+	}
+	enqueue(t, old, msg("k", "before"))
+	if err := old.Migrate(t.Context(), pool); err != nil {
+		t.Fatalf("upgrade: %v", err)
+	}
+	if got, want := catalog(t, old), catalog(t, fresh); !slices.Equal(got, want) {
+		t.Fatalf("upgraded schema differs from a fresh install:\n got %q\nwant %q", got, want)
+	}
+	enqueue(t, old, msg("k", "after"))
+	if n := count(t, old, "key = 'k'"); n != 2 {
+		t.Fatalf("rows of k = %d, want 2", n)
 	}
 }
 
@@ -482,6 +512,62 @@ func TestQuotedSchemaAndLockClass(t *testing.T) {
 	}
 }
 
+// TestEnqueueSameKeyAcrossLockClasses checks that two Outbox values on the
+// same schema serialise transactions for one key even when their LockClass
+// differs, as two services with different configuration would. If the second
+// transaction does not wait, it commits a higher seq while the lower one is
+// still open, and the relay can publish the key out of commit order.
+func TestEnqueueSameKeyAcrossLockClasses(t *testing.T) {
+	ctx := t.Context()
+	a := newOutbox(t, Config{})
+	b, err := New(Config{Schema: a.schema, LockClass: a.lockClass + 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := "lockclass-" + randomSchema()
+
+	t1, err := testPool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = t1.Rollback(ctx) }()
+	if err := a.Enqueue(ctx, t1, msg(key, "1")); err != nil {
+		t.Fatal(err)
+	}
+
+	second := make(chan error, 1)
+	go func() {
+		tx, err := testPool.Begin(ctx)
+		if err != nil {
+			second <- err
+			return
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if err := b.Enqueue(ctx, tx, msg(key, "2")); err != nil {
+			second <- err
+			return
+		}
+		second <- tx.Commit(ctx)
+	}()
+	select {
+	case err := <-second:
+		var visible []string
+		rows, qerr := testPool.Query(ctx, a.render("SELECT convert_from(payload, 'UTF8') FROM __S__.messages WHERE key = $1 ORDER BY seq"), key)
+		if qerr == nil {
+			visible, qerr = pgx.CollectRows(rows, pgx.RowTo[string])
+		}
+		t.Fatalf("a transaction with another LockClass did not wait for the open one (err %v); "+
+			"committed rows of the key by seq: %q (query err %v), while message 1 is still uncommitted", err, visible, qerr)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err := t1.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-second; err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestEnqueuePinsSearchPath checks that enqueue() carries its own
 // search_path, and that Enqueue works when the caller's search_path puts
 // another schema before pg_catalog.
@@ -489,11 +575,15 @@ func TestEnqueuePinsSearchPath(t *testing.T) {
 	pool := needDB(t)
 	o := newOutbox(t, Config{})
 	var config []string
+	var definer bool
 	err := pool.QueryRow(t.Context(),
-		"SELECT p.proconfig FROM pg_catalog.pg_proc p WHERE p.oid = $1::regprocedure",
-		o.qschema+".enqueue(int4, int4[], text[], text[], text[], text[], bytea[])").Scan(&config)
+		"SELECT p.proconfig, p.prosecdef FROM pg_catalog.pg_proc p WHERE p.oid = $1::regprocedure",
+		o.qschema+".enqueue(int4, int4[], text[], text[], text[], text[], bytea[])").Scan(&config, &definer)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !definer {
+		t.Fatal("enqueue() is not SECURITY DEFINER")
 	}
 	if want := []string{"search_path=pg_catalog, pg_temp"}; !slices.Equal(config, want) {
 		t.Fatalf("proconfig = %q, want %q", config, want)

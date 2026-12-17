@@ -14,7 +14,7 @@ The whole design rests on one claim: **within a key, `seq` order is commit order
 
 | | Invariant | Enforced by |
 |---|---|---|
-| I1 | Within one key, if a row is visible, every lower-`seq` row of that key is visible (committed) too. | The producer lock (§3). |
+| I1 | Within one key, if a row is visible, every lower-`seq` row of that key is visible (committed) too. | The producer lock in `enqueue()`, the only way to insert (§3). |
 | I2 | One pass reads from one snapshot. | The read is a single statement. |
 | I3 | The read never hides a row that could block its key. A keyed row that is not yet due is returned and blocks its key in this pass; keys that are held or delayed are excluded whole. | The read query and `plan` (§4.2). |
 | I4 | Rows of one key in one pass are published sequentially, and the chain stops at its first failure. | `publishEach`. |
@@ -33,7 +33,12 @@ Why this gives I1: transactions that enqueue for the same key hold its lock unti
 
 Why advisory locks rather than a row lock on a keys table: no extra table, no extra write per message, no bloat. The two-argument form, with its own class (`0x6f627067`), never collides with the application's single-`bigint` advisory locks.
 
-The class comes from each process's `Config.LockClass` and is passed to `enqueue()` as an argument; it is not stored in the schema. I1 therefore holds only while every producer of a schema uses the same class. Two producers with different classes take different locks for the same key, so neither waits, and a higher `seq` can commit while a lower one is still open. Nothing detects the mismatch today.
+**The schema owns the lock (since schema version 2).** I1 holds only if every transaction that inserts a row takes the key's lock in the same class. In version 1 the class came from each process's `Config.LockClass`, passed to `enqueue()` as an argument, and producers held `INSERT` on `messages`. Two producers configured with different classes took different locks for the same key, so neither waited and a higher `seq` could commit while a lower one was still open; `TestEnqueueSameKeyAcrossLockClasses` reproduced it. A producer could also insert directly and skip the lock. Version 2 closes both:
+
+- `enqueue()` locks in the class recorded when the migration ran, and ignores its `lock_class` argument, which stays in the signature so builds of version 1 still call it.
+- `enqueue()` is `SECURITY DEFINER`, running as the schema owner, with its `search_path` pinned and no dynamic SQL. `INSERT` on `messages` is revoked from every role but the owner, and `EXECUTE` on `enqueue()` from `PUBLIC`, which PostgreSQL grants by default. A producer needs only `USAGE` on the schema and `EXECUTE` on the function, so `enqueue()` is the only way to insert.
+
+The lock keys stay the Go FNV-1a hashes the caller passes, so locks taken before and after the migration are the same for a producer whose class is the recorded one. The owner must not be a superuser: a definer function runs with its owner's rights. `TestNonSuperuserOwner` runs that setup end to end.
 
 The sequence uses `CACHE 1`. Cached sequence values interleave across sessions, which is harmless for correctness but makes `seq` order further from commit order across keys, and makes the measurements harder to reason about.
 
@@ -135,7 +140,7 @@ A statement that alters a table in use waits for every transaction on that table
 
 ### 9.1 Compatibility between builds and schema versions
 
-**Status:** the decision table is implemented in `Migrate`, in the relay's check at start, and in the operator functions. The re-check on lease renewal, and recording `min_reader` in the schema, come with schema v2.
+**Status:** implemented. Schema version 2 records `min_reader`; the decision table is used by `Migrate`, the relay at start, on acquiring the lease and on every renewal, and the operator functions.
 
 **Today (v1).** A build knows one schema version, `schemaVersion`. The relay requires the database to hold exactly that version, and checks it once, when `Run` starts. `Enqueue` and the operator calls do not check it. With a second schema version this means:
 
@@ -157,7 +162,7 @@ A statement that alters a table in use waits for every transaction on that table
 
 **Who checks, and when.**
 
-- The relay checks at start, as today, and again on every lease renewal, in the same statement, so it costs no extra round trip. When the check fails it stops publishing and `Run` returns the error. Running on a schema it does not understand is worse than stopping.
+- The relay checks at start, and again when it acquires the lease and on every renewal, in the same statement, so it costs no extra round trip. When the check fails it cancels in-flight publishes, as on a lost lease, releases the lease, and `Run` returns the error. Running on a schema it does not understand is worse than stopping. `TestRelayStopsWhenSchemaChanges` covers it.
 - `Enqueue` keeps its single round trip and does not check in advance. It cannot ask afterwards either: when PostgreSQL reports the enqueue function missing (`42883`), the caller's transaction is already aborted, and `Enqueue` has no other connection. It returns `ErrNotMigrated`, whose documentation names both causes. A migration must therefore keep `enqueue()` callable the way older builds call it for as long as its `min_reader` admits them.
 - Operator calls are not on a hot path: they check before every call, at the cost of one extra round trip.
 - The relay treats a permission error (`42501`) at start as fatal too: retrying cannot fix missing grants, and retrying forever would look like an outage.
@@ -174,12 +179,12 @@ A statement that alters a table in use waits for every transaction on that table
 - `min_reader` unchanged: run `Migrate`, then roll out the new build. Old and new replicas can run side by side, and rolling the binary back stays possible.
 - `min_reader` raised: stop every relay of the schema, and every producer if `enqueue()` changed how it is called; run `Migrate`; start the new build. Delivery pauses for that time; nothing is lost, because messages wait in the table.
 
-**The first migration that introduces this model.** Builds up to v0.1.x read only `max(version)` and require it to equal 1, so they refuse any version 2, whatever its `min_reader`. Upgrading from v0.1.x therefore always needs the ordered deploy above, once. Relays of v0.1.x that are already running do not re-check; the version 2 migration must be safe for them to keep running until they restart, or the upgrade notes must say to stop them first.
+**The first migration that introduces this model.** Builds up to v0.1.x read only `max(version)` and require it to equal 1, so they refuse any version 2 when they start, whatever its `min_reader`. Version 2 has `min_reader = 1` and is safe for v0.1.x code that is already running: its relay reads and writes the same tables with the same statements, and its producer calls `enqueue()` with the same arguments, of which the class is now ignored. So upgrading from v0.1.x needs no ordered deploy: run `Migrate`, then roll out; a v0.1.x replica that restarts before it is replaced refuses to start, and the others keep working.
 
 **Tests a migration must pass.**
 
-- A fresh install at *N* and an upgrade from version 1 through *N* produce the same catalog: tables, columns, constraints, functions with their settings, and grants.
-- When `min_reader(N)` ≤ *N* − 1: the integration tests of the previous release, checked out from its tag, pass against a database migrated by the current build.
+- A fresh install at *N* and an upgrade from version 1 through *N* produce the same catalog: tables, columns, constraints, functions with their settings, and grants (`TestInstallPathsMatch`, `TestUpgradeFromV1`).
+- When `min_reader(N)` ≤ *N* − 1, older code must still run on *N*. Running the previous release's test suite against a migrated database is not practical, because those tests run their own `Migrate`, which refuses a newer schema. Instead the migration states why each statement the older build sends still works, and a test exercises the older calling convention where it changed. For version 2 these are `TestEnqueueSameKeyAcrossLockClasses`, which calls `enqueue()` with another class, and the relay tests, whose statements are those of v0.1.x apart from the lease queries.
 
 **Considered and rejected.**
 
@@ -197,7 +202,9 @@ Out of scope here, and needed before a migration alters a table that is in use: 
 | `TestOrderingIsolationLevels` | Order under READ COMMITTED, REPEATABLE READ and SERIALIZABLE. |
 | `TestStaleTermWritesAreRejected` | Writes from a fenced ex-leader. |
 | `TestFailoverKill9`, `TestFailoverSIGSTOP…` | Loss, reordering and the takeover gap when a leader process (a real child process) is killed or frozen. |
-| `TestLeastPrivilegeRoles` | Missing or excessive privileges in `GrantSQL`. |
+| `TestLeastPrivilegeRoles` | Missing or excessive privileges in `GrantSQL`: a producer that can insert past `enqueue()`, or a role without `EXECUTE` that can call it. |
+| `TestUpgradeRevokesDirectInsert` | A version 1 grant of `INSERT` that survives the upgrade. |
+| `TestEnqueueSameKeyAcrossLockClasses` | Producers with different `LockClass` that do not serialise a key. |
 | `TestRelayDeadHoldsKeyOthersFlow`, `…MaxAttemptsThenDiscard` | Holds, `Requeue` order, `Discard`. |
 | `TestRelayUnavailable…`, `TestRelayPlainErrorsOnManyKeysAreAnOutage` | Outages burning attempts or dead-lettering. |
 | `TestRelayShutdownGrace…` | Lost acknowledgements on shutdown; attempts counted for aborted publishes. |

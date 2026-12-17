@@ -204,12 +204,21 @@ func (r *Relay) setStatus(f func(*RelayStatus)) {
 // past the time the last good renew made the lease valid.
 var errLeaseLost = errors.New("outboxpg: lease lost")
 
+// errSchemaChanged ends a leadership term, and Run, when the lease query finds
+// the schema at a version this build cannot run on: a migration ran while the
+// relay was running. It wraps the ErrNotMigrated or ErrSchemaVersion that
+// compatible returned. In-flight publishes are cancelled at once, as on a lost
+// lease, and the lease is released.
+var errSchemaChanged = errors.New("outboxpg: schema changed while the relay was running")
+
 // Run elects a leader and relays until ctx is cancelled, then returns nil.
 // Transient database and destination errors are observed, backed off and
 // retried; they never end Run. Run returns an error only when retrying cannot
 // help: the schema is not migrated far enough for this build (ErrNotMigrated),
 // it has a newer version this build cannot run on (ErrSchemaVersion), or the
-// relay's role lacks a privilege (a *pgconn.PgError with code 42501).
+// relay's role lacks a privilege (a *pgconn.PgError with code 42501). The
+// leader re-checks the version on every lease renewal, so a migration to a
+// version this build cannot run on also ends Run, within LeaseRenew.
 func (r *Relay) Run(ctx context.Context) error {
 	if !r.runMu.CompareAndSwap(false, true) {
 		return ErrRelayRunning
@@ -237,6 +246,8 @@ func (r *Relay) Run(ctx context.Context) error {
 	for ctx.Err() == nil {
 		term, ok, err := r.acquire(ctx)
 		switch {
+		case errors.Is(err, errSchemaChanged):
+			return err
 		case err != nil:
 			if ctx.Err() == nil {
 				r.emit(ctx, Event{Kind: EventError, Err: err})
@@ -246,30 +257,45 @@ func (r *Relay) Run(ctx context.Context) error {
 			sleep(ctx, r.cfg.LeaseRenew)
 		default:
 			retry.reset()
-			r.lead(ctx, term)
+			if err := r.lead(ctx, term); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
 // acquire tries to take the lease. It returns the new term and true, or false
-// when another holder has a live lease.
+// when another holder has a live lease. When the lease was taken on a schema
+// this build cannot run on, it releases the lease again and returns the
+// error, wrapped in errSchemaChanged.
 func (r *Relay) acquire(ctx context.Context) (int64, bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, r.cfg.WriteTimeout)
+	actx, cancel := context.WithTimeout(ctx, r.cfg.WriteTimeout)
 	defer cancel()
 	var term int64
-	err := r.db.QueryRow(ctx, r.o.q.acquire, r.cfg.Holder, r.cfg.LeaseTTL.Microseconds()).Scan(&term)
+	var st schemaState
+	err := r.db.QueryRow(actx, r.o.q.acquire, r.cfg.Holder, r.cfg.LeaseTTL.Microseconds()).Scan(&term, &st.version, &st.minReader)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, false, nil
 	}
 	if err != nil {
 		return 0, false, fmt.Errorf("outboxpg: acquire lease: %w", err)
 	}
+	if err := compatible(st, schemaVersion); err != nil {
+		wctx, wcancel := r.recordCtx(ctx)
+		defer wcancel()
+		if _, rerr := r.db.Exec(wctx, r.o.q.release, r.cfg.Holder, term); rerr != nil {
+			r.emit(ctx, Event{Kind: EventError, Err: fmt.Errorf("outboxpg: release lease: %w", rerr)})
+		}
+		return 0, false, fmt.Errorf("%w: %w", errSchemaChanged, err)
+	}
 	return term, true, nil
 }
 
-// lead runs passes while this relay holds the lease with term.
-func (r *Relay) lead(ctx context.Context, term int64) {
+// lead runs passes while this relay holds the lease with term. It returns an
+// error, wrapped in errSchemaChanged, only when a renewal found the schema
+// changed to a version this build cannot run on; Run then returns it.
+func (r *Relay) lead(ctx context.Context, term int64) error {
 	r.setStatus(func(s *RelayStatus) { s.Leader, s.Term = true, term })
 	r.emit(ctx, Event{Kind: EventLeaderAcquired, Term: term})
 
@@ -308,7 +334,8 @@ func (r *Relay) lead(ctx context.Context, term int64) {
 	}
 	close(done)
 
-	lost := errors.Is(context.Cause(leaderCtx), errLeaseLost)
+	cause := context.Cause(leaderCtx)
+	lost := errors.Is(cause, errLeaseLost)
 	if !lost {
 		wctx, cancel := r.recordCtx(ctx)
 		if _, err := r.db.Exec(wctx, r.o.q.release, r.cfg.Holder, term); err != nil {
@@ -320,6 +347,10 @@ func (r *Relay) lead(ctx context.Context, term int64) {
 	wg.Wait()
 	r.setStatus(func(s *RelayStatus) { s.Leader, s.BreakerOpen = false, false })
 	r.emit(ctx, Event{Kind: EventLeaderLost, Term: term})
+	if errors.Is(cause, errSchemaChanged) {
+		return cause
+	}
+	return nil
 }
 
 // limitPublishes ends the publish context pubCtx, through cancelPub, when
@@ -332,7 +363,7 @@ func (r *Relay) limitPublishes(leaderCtx context.Context, cancelPub context.Canc
 		return
 	case <-leaderCtx.Done():
 	}
-	if errors.Is(context.Cause(leaderCtx), errLeaseLost) {
+	if cause := context.Cause(leaderCtx); errors.Is(cause, errLeaseLost) || errors.Is(cause, errSchemaChanged) {
 		cancelPub()
 		return
 	}
@@ -355,7 +386,9 @@ func (r *Relay) recordCtx(ctx context.Context) (context.Context, context.CancelF
 
 // renewLoop renews the lease every LeaseRenew. The lease counts as lost when
 // the database says so, or when no renewal has succeeded for LeaseTTL minus
-// one renew interval (a margin for clock-rate differences).
+// one renew interval (a margin for clock-rate differences). Each renewal also
+// re-checks the schema version; a version this build cannot run on ends the
+// term with errSchemaChanged.
 func (r *Relay) renewLoop(ctx context.Context, lose context.CancelCauseFunc, term int64) {
 	validUntil := time.Now().Add(r.cfg.LeaseTTL - r.cfg.LeaseRenew)
 	t := time.NewTicker(r.cfg.LeaseRenew)
@@ -368,12 +401,17 @@ func (r *Relay) renewLoop(ctx context.Context, lose context.CancelCauseFunc, ter
 		}
 		sent := time.Now()
 		rctx, cancel := context.WithTimeout(ctx, r.cfg.LeaseRenew)
-		tag, err := r.db.Exec(rctx, r.o.q.renew, r.cfg.Holder, term, r.cfg.LeaseTTL.Microseconds())
+		var st schemaState
+		err := r.db.QueryRow(rctx, r.o.q.renew, r.cfg.Holder, term, r.cfg.LeaseTTL.Microseconds()).Scan(&st.version, &st.minReader)
 		cancel()
 		switch {
-		case err == nil && tag.RowsAffected() == 1:
-			validUntil = sent.Add(r.cfg.LeaseTTL - r.cfg.LeaseRenew)
 		case err == nil:
+			validUntil = sent.Add(r.cfg.LeaseTTL - r.cfg.LeaseRenew)
+			if cerr := compatible(st, schemaVersion); cerr != nil {
+				lose(fmt.Errorf("%w: %w", errSchemaChanged, cerr))
+				return
+			}
+		case errors.Is(err, pgx.ErrNoRows):
 			lose(errLeaseLost)
 			return
 		default:
