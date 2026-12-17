@@ -2,13 +2,12 @@ package outboxpg
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	mrand "math/rand/v2"
+	"math/rand/v2"
 	"os"
 	"strings"
 	"sync"
@@ -69,6 +68,10 @@ type RelayConfig struct {
 	Logger *slog.Logger
 }
 
+// defaultReadWindow is the default RelayConfig.ReadWindow.
+const defaultReadWindow = 1_000
+
+// withDefaults fills zero fields with their defaults and validates c.
 func (c RelayConfig) withDefaults() (RelayConfig, error) {
 	dur := func(v *time.Duration, d time.Duration) {
 		if *v == 0 {
@@ -87,7 +90,7 @@ func (c RelayConfig) withDefaults() (RelayConfig, error) {
 	dur(&c.LeaseRenew, 3*time.Second)
 	dur(&c.ShutdownGrace, 10*time.Second)
 	dur(&c.WriteTimeout, 5*time.Second)
-	num(&c.ReadWindow, 1_000)
+	num(&c.ReadWindow, defaultReadWindow)
 	num(&c.MaxWindowBytes, 32<<20)
 	num(&c.MaxInFlightKeys, 64)
 	num(&c.MaxAttempts, 20)
@@ -111,6 +114,8 @@ func (c RelayConfig) withDefaults() (RelayConfig, error) {
 	return c, nil
 }
 
+// defaultHolder returns host/pid/random. The random part keeps two relays in
+// one process, or a restarted process with a reused pid, from sharing a holder.
 func defaultHolder() string {
 	host, err := os.Hostname()
 	if err != nil || host == "" {
@@ -120,7 +125,7 @@ func defaultHolder() string {
 		host = host[:200]
 	}
 	var b [12]byte
-	_, _ = rand.Read(b[:]) // crypto/rand.Read never returns an error since Go 1.24.
+	randomBytes(b[:])
 	return fmt.Sprintf("%s/%d/%s", strings.ToValidUTF8(host, "?"), os.Getpid(), hex.EncodeToString(b[:]))
 }
 
@@ -133,7 +138,7 @@ func defaultBackoff(attempt int) time.Duration {
 		d = min(ceiling, base<<max(attempt-1, 0))
 	}
 	half := d / 2
-	return half + mrand.N(half+1) // #nosec G404 -- jitter, not security.
+	return half + rand.N(half+1)
 }
 
 // RelayStatus is a snapshot of a relay's state.
@@ -190,12 +195,16 @@ func (r *Relay) Status() RelayStatus {
 	return r.status
 }
 
+// setStatus applies f to the status under the lock that Status reads with.
 func (r *Relay) setStatus(f func(*RelayStatus)) {
 	r.mu.Lock()
 	f(&r.status)
 	r.mu.Unlock()
 }
 
+// errLeaseLost ends a leadership term when a renew matches no row, because
+// another holder or a newer term owns the lease, or when renews keep failing
+// past the time the last good renew made the lease valid.
 var errLeaseLost = errors.New("outboxpg: lease lost")
 
 // Run elects a leader and relays until ctx is cancelled, then returns nil.
@@ -244,6 +253,8 @@ func (r *Relay) Run(ctx context.Context) error {
 	return nil
 }
 
+// acquire tries to take the lease. It returns the new term and true, or false
+// when another holder has a live lease.
 func (r *Relay) acquire(ctx context.Context) (int64, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, r.cfg.WriteTimeout)
 	defer cancel()
@@ -267,30 +278,12 @@ func (r *Relay) lead(ctx context.Context, term int64) {
 	leaderCtx, lose := context.WithCancelCause(ctx)
 	defer lose(nil)
 
-	// Publishes outlive ctx by ShutdownGrace, but stop at once on lease loss.
 	pubCtx, cancelPub := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelPub()
 	done := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Go(func() { r.renewLoop(leaderCtx, lose, term) })
-	wg.Go(func() {
-		select {
-		case <-done:
-			return
-		case <-leaderCtx.Done():
-		}
-		if errors.Is(context.Cause(leaderCtx), errLeaseLost) {
-			cancelPub()
-			return
-		}
-		t := time.NewTimer(r.cfg.ShutdownGrace)
-		defer t.Stop()
-		select {
-		case <-t.C:
-		case <-done:
-		}
-		cancelPub()
-	})
+	wg.Go(func() { r.limitPublishes(leaderCtx, cancelPub, done) })
 
 	b := breaker{}
 	interval := r.cfg.PollInterval
@@ -319,7 +312,7 @@ func (r *Relay) lead(ctx context.Context, term int64) {
 
 	lost := errors.Is(context.Cause(leaderCtx), errLeaseLost)
 	if !lost {
-		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.cfg.WriteTimeout)
+		wctx, cancel := r.recordCtx(ctx)
 		if _, err := r.db.Exec(wctx, r.o.q.release, r.cfg.Holder, term); err != nil {
 			r.emit(ctx, Event{Kind: EventError, Err: fmt.Errorf("outboxpg: release lease: %w", err)})
 		}
@@ -330,6 +323,37 @@ func (r *Relay) lead(ctx context.Context, term int64) {
 	r.setStatus(func(s *RelayStatus) { s.Leader, s.BreakerOpen = false, false })
 	r.emit(ctx, Event{Kind: EventLeaderLost, Term: term})
 	r.log(ctx, slog.LevelInfo, "outboxpg: leader stopped", "term", term, "lease_lost", lost)
+}
+
+// limitPublishes ends the publish context pubCtx, through cancelPub, when
+// publishes must stop: at once when the lease is lost, or ShutdownGrace after
+// leaderCtx ends for any other reason, so in-flight publishes can finish on
+// shutdown. It returns early when done is closed, after the last pass.
+func (r *Relay) limitPublishes(leaderCtx context.Context, cancelPub context.CancelFunc, done <-chan struct{}) {
+	select {
+	case <-done:
+		return
+	case <-leaderCtx.Done():
+	}
+	if errors.Is(context.Cause(leaderCtx), errLeaseLost) {
+		cancelPub()
+		return
+	}
+	t := time.NewTimer(r.cfg.ShutdownGrace)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-done:
+	}
+	cancelPub()
+}
+
+// recordCtx returns the context for statements that record what already
+// happened: delivered rows, failures, the lease release. It is bounded by
+// WriteTimeout and survives the cancellation of ctx, because an outcome that
+// is not recorded turns into a duplicate or a lost attempt count.
+func (r *Relay) recordCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), r.cfg.WriteTimeout)
 }
 
 // renewLoop renews the lease every LeaseRenew. The lease counts as lost when
@@ -368,12 +392,15 @@ func (r *Relay) renewLoop(ctx context.Context, lose context.CancelCauseFunc, ter
 	}
 }
 
+// passResult tells the run loop how a pass went: how many rows it read,
+// whether the read window was full, and whether any acked row was deleted.
 type passResult struct {
 	read     int
 	full     bool
 	progress bool
 }
 
+// failure is one row whose publish failed, with the class of its error.
 type failure struct {
 	r     row
 	class errClass
@@ -381,6 +408,8 @@ type failure struct {
 	err   error
 }
 
+// outcome collects acked seqs and failures from concurrent publishes of one
+// pass. stop is set by an Unavailable error, so no new publish starts.
 type outcome struct {
 	mu       sync.Mutex
 	acked    []int64
@@ -408,8 +437,7 @@ func (r *Relay) pass(leaderCtx, pubCtx context.Context, term int64, b *breaker) 
 	out := &outcome{}
 	r.publishAll(leaderCtx, pubCtx, chains, out)
 
-	// Record what happened, even if ctx was cancelled meanwhile.
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(leaderCtx), r.cfg.WriteTimeout)
+	wctx, cancel := r.recordCtx(leaderCtx)
 	defer cancel()
 	if len(out.acked) > 0 {
 		if _, err := r.db.Exec(wctx, r.o.q.deleteAcked, out.acked); err != nil {
@@ -426,6 +454,8 @@ func (r *Relay) pass(leaderCtx, pubCtx context.Context, term int64, b *breaker) 
 	return res
 }
 
+// read runs the read window query in one statement, so the pass sees one
+// snapshot (invariant I2). It returns the rows and their total payload bytes.
 func (r *Relay) read(ctx context.Context) ([]row, int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, r.cfg.WriteTimeout)
 	defer cancel()
@@ -489,10 +519,14 @@ func (r *Relay) publishAll(leaderCtx, pubCtx context.Context, chains []chain, ou
 	wg.Wait()
 }
 
+// delivery builds what the publisher sees from a row. Attempt counts from 1.
 func delivery(x row) Delivery {
 	return Delivery{Message: x.msg, Attempt: x.attempts + 1, EnqueuedAt: x.enqueued}
 }
 
+// publishEach publishes the rows of c one at a time, and stops at the first
+// failure, so that no row overtakes an earlier row of its key (invariant I4).
+// It also stops when the pass must stop starting publishes.
 func (r *Relay) publishEach(leaderCtx, pubCtx context.Context, c chain, out *outcome) {
 	for _, x := range c.rows {
 		if out.stop.Load() || leaderCtx.Err() != nil {
@@ -507,10 +541,13 @@ func (r *Relay) publishEach(leaderCtx, pubCtx context.Context, c chain, out *out
 			continue
 		}
 		r.fail(leaderCtx, pubCtx, out, x, err)
-		return // the chain stops at its first failure (invariant I4)
+		return
 	}
 }
 
+// publishChain hands all rows of c to the ChainPublisher in one call. The
+// acknowledged prefix counts as delivered, the next row as failed, and the
+// rest as not attempted.
 func (r *Relay) publishChain(leaderCtx, pubCtx context.Context, c chain, out *outcome) {
 	ds := make([]Delivery, len(c.rows))
 	for i, x := range c.rows {
@@ -529,6 +566,7 @@ func (r *Relay) publishChain(leaderCtx, pubCtx context.Context, c chain, out *ou
 	}
 }
 
+// ack records x as delivered in out and emits EventPublished.
 func (r *Relay) ack(ctx context.Context, out *outcome, x row, d time.Duration) {
 	out.mu.Lock()
 	out.acked = append(out.acked, x.seq)
@@ -539,14 +577,10 @@ func (r *Relay) ack(ctx context.Context, out *outcome, x row, d time.Duration) {
 	})
 }
 
+// fail records the failed publish of x in out and emits EventFailed. An
+// Unavailable error makes the pass stop starting publishes.
 func (r *Relay) fail(ctx, pubCtx context.Context, out *outcome, x row, err error) {
-	class, after := classify(err)
-	if pubCtx.Err() != nil {
-		// We cancelled the publish ourselves (shutdown grace expired or lease
-		// lost). Its outcome is unknown: write nothing and let the next leader
-		// publish it again.
-		class = classAborted
-	}
+	class, after := failureClass(pubCtx, err)
 	if class == classUnavailable {
 		out.stop.Store(true)
 	}
@@ -559,6 +593,18 @@ func (r *Relay) fail(ctx, pubCtx context.Context, out *outcome, x row, err error
 	})
 }
 
+// failureClass classifies a publish error. If pubCtx is done, the relay
+// cancelled the publish itself, because the shutdown grace expired or the
+// lease was lost. Its outcome is then unknown, so it is classAborted: nothing
+// is written, and the next leader publishes it again.
+func failureClass(pubCtx context.Context, err error) (errClass, time.Duration) {
+	if pubCtx.Err() != nil {
+		return classAborted, 0
+	}
+	return classify(err)
+}
+
+// safePublish calls p.Publish and turns a panic into an error.
 func safePublish(ctx context.Context, p Publisher, d Delivery) (err error) {
 	defer func() {
 		if v := recover(); v != nil {
@@ -568,6 +614,8 @@ func safePublish(ctx context.Context, p Publisher, d Delivery) (err error) {
 	return p.Publish(ctx, d)
 }
 
+// safeChain calls p.PublishChain and turns a panic into an error with
+// nothing acknowledged.
 func safeChain(ctx context.Context, p ChainPublisher, ds []Delivery) (n int, err error) {
 	defer func() {
 		if v := recover(); v != nil {
@@ -619,6 +667,8 @@ func (r *Relay) recordFailures(wctx, ctx context.Context, term int64, fs []failu
 	}
 }
 
+// backoff calls the configured Backoff, clamped at zero. A panic in it falls
+// back to defaultBackoff, so a faulty hook cannot stop retries.
 func (r *Relay) backoff(attempt int) (d time.Duration) {
 	defer func() {
 		if recover() != nil {
@@ -628,6 +678,8 @@ func (r *Relay) backoff(attempt int) (d time.Duration) {
 	return max(r.cfg.Backoff(attempt), 0)
 }
 
+// errorText returns the text stored as last_error, through ErrorText when set,
+// made storable as PostgreSQL text. A panic in ErrorText stores a fixed text.
 func (r *Relay) errorText(err error) (s string) {
 	defer func() {
 		if recover() != nil {
@@ -655,6 +707,7 @@ func truncateText(s string, limit int) string {
 	return s[:cut]
 }
 
+// emit sends e to the Observer, if any, and recovers a panic in it.
 func (r *Relay) emit(ctx context.Context, e Event) {
 	if r.cfg.Observer == nil {
 		return
@@ -663,6 +716,7 @@ func (r *Relay) emit(ctx context.Context, e Event) {
 	r.cfg.Observer.Observe(ctx, e)
 }
 
+// log writes to the configured Logger, if any.
 func (r *Relay) log(ctx context.Context, level slog.Level, msg string, args ...any) {
 	if r.cfg.Logger != nil {
 		r.cfg.Logger.Log(ctx, level, msg, args...)
@@ -681,10 +735,14 @@ func sleep(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+// delay is a doubling delay from base up to ceiling. Run uses it between
+// failed schema checks and failed lease acquisitions.
 type delay struct{ cur, base, ceiling time.Duration }
 
+// newDelay returns a delay whose first next is base.
 func newDelay(base, ceiling time.Duration) *delay { return &delay{base: base, ceiling: ceiling} }
 
+// next returns base on the first call and doubles up to ceiling after that.
 func (d *delay) next() time.Duration {
 	if d.cur == 0 {
 		d.cur = d.base
@@ -694,4 +752,5 @@ func (d *delay) next() time.Duration {
 	return d.cur
 }
 
+// reset makes the next call to next return base.
 func (d *delay) reset() { d.cur = 0 }

@@ -43,6 +43,8 @@ type Limits struct {
 	MaxBytesPerCall    int // default 64 MiB, payloads plus headers
 }
 
+// withDefaults fills zero fields with their defaults and rejects values outside
+// the bounds that the schema and the advisory lock budget allow.
 func (l Limits) withDefaults() (Limits, error) {
 	def := func(v *int, d int) {
 		if *v == 0 {
@@ -72,6 +74,8 @@ func validText(s string) bool {
 	return utf8.ValidString(s) && !strings.ContainsRune(s, 0)
 }
 
+// invalid returns an ErrInvalidMessage error that names the index of the bad
+// message in the Enqueue call.
 func invalid(i int, format string, args ...any) error {
 	return fmt.Errorf("%w: message %d: %s", ErrInvalidMessage, i, fmt.Sprintf(format, args...))
 }

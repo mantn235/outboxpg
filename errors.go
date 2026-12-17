@@ -22,6 +22,8 @@ var (
 	ErrRelayRunning = errors.New("outboxpg: relay is already running")
 )
 
+// errClass is how the relay treats a publish error: whether it counts an
+// attempt, delays the key, opens the breaker or writes nothing.
 type errClass uint8
 
 const (
@@ -32,6 +34,8 @@ const (
 	classAborted                     // relay is stopping or lost the lease: write nothing
 )
 
+// classifiedError carries the class that Permanent, RetryAfter or Unavailable
+// gave to an error, and keeps the error for errors.Is and errors.As.
 type classifiedError struct {
 	err   error
 	class errClass
@@ -71,6 +75,8 @@ func Unavailable(err error) error {
 	return &classifiedError{err: err, class: classUnavailable}
 }
 
+// classify returns the class of err and, for RetryAfter, the delay. An error
+// that no constructor marked is transient.
 func classify(err error) (errClass, time.Duration) {
 	if ce, ok := errors.AsType[*classifiedError](err); ok {
 		return ce.class, ce.after

@@ -20,6 +20,8 @@ const DefaultSchema = "outboxpg"
 // two-argument form never collides with the application's single-bigint locks.
 const DefaultLockClass int32 = defaultLockClassBits
 
+// schemaName matches the schema names that New accepts: an unquoted lowercase
+// PostgreSQL identifier of at most 63 bytes, so it never needs quoting rules.
 var schemaName = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
 
 // Config configures an Outbox. The zero value is valid.
@@ -154,15 +156,20 @@ func (o *Outbox) enqueueArgs(msgs []Message) ([]any, error) {
 			lockSet[lockHash(m.Key)] = struct{}{}
 		}
 	}
-	// Lock in ascending hash order. Sorting by key would not do: two keys can
-	// hash in the opposite order of their names, and two transactions taking
-	// the same locks in different orders deadlock.
-	locks := make([]int32, 0, len(lockSet))
-	for h := range lockSet {
+	return []any{o.lockClass, sortedLocks(lockSet), ids, keys, types, headers, payloads}, nil
+}
+
+// sortedLocks returns the lock hashes in ascending order, the order enqueue()
+// takes them in. Sorting by key name would not do: two keys can hash in the
+// opposite order of their names, and two transactions that take the same
+// locks in different orders deadlock.
+func sortedLocks(set map[int32]struct{}) []int32 {
+	locks := make([]int32, 0, len(set))
+	for h := range set {
 		locks = append(locks, h)
 	}
 	slices.Sort(locks)
-	return []any{o.lockClass, locks, ids, keys, types, headers, payloads}, nil
+	return locks
 }
 
 // lockHash is the 32-bit FNV-1a hash of key, computed in Go so the lock key
@@ -171,5 +178,5 @@ func (o *Outbox) enqueueArgs(msgs []Message) ([]any, error) {
 func lockHash(key string) int32 {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(key))
-	return int32(h.Sum32()) // #nosec G115 -- intentional bit reinterpretation into the int4 lock space.
+	return int32(h.Sum32())
 }

@@ -96,16 +96,13 @@ func (o *Outbox) SchemaSQL() string {
 		o.render("INSERT INTO __S__.schema_version (version) VALUES (1);\n")
 }
 
+// render puts the quoted schema in place of every __S__ in sql.
 func (o *Outbox) render(sql string) string { return strings.ReplaceAll(sql, "__S__", o.qschema) }
 
 // Migrate creates or upgrades the schema. It is explicit and idempotent, and
 // concurrent callers are serialised by an advisory lock, so it is safe to run
 // from several replicas at once. It never runs implicitly.
 func (o *Outbox) Migrate(ctx context.Context, db DB) error {
-	// The advisory lock serialises callers, but a caller that waited on it
-	// can still check IF NOT EXISTS against a catalog snapshot from before the
-	// winner committed, and fail with a duplicate. A new transaction sees the
-	// winner's work, so retry.
 	var err error
 	for range 5 {
 		if err = o.migrate(ctx, db); !isDuplicate(err) {
@@ -115,18 +112,20 @@ func (o *Outbox) Migrate(ctx context.Context, db DB) error {
 	return err
 }
 
+// duplicateCodes are the SQLSTATEs unique_violation, duplicate_schema,
+// duplicate_table, duplicate_object and duplicate_function.
+var duplicateCodes = map[string]bool{"23505": true, "42P06": true, "42P07": true, "42710": true, "42723": true}
+
+// isDuplicate reports whether err says an object already exists. Migrate
+// retries such errors. The advisory lock serialises callers, but a caller
+// that waited on it can still check IF NOT EXISTS against a catalog snapshot
+// from before the winner committed. A new transaction sees the winner's work.
 func isDuplicate(err error) bool {
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) {
-		return false
-	}
-	switch pgErr.Code {
-	case "23505", "42P06", "42P07", "42710", "42723": // unique, schema, table, object, function
-		return true
-	}
-	return false
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	return ok && duplicateCodes[pgErr.Code]
 }
 
+// migrate runs one attempt of Migrate in one transaction.
 func (o *Outbox) migrate(ctx context.Context, db DB) error {
 	tx, err := beginner(db).Begin(ctx)
 	if err != nil {
@@ -201,6 +200,8 @@ type DB interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
+// txBeginner is the part of a DB that Migrate needs to run in its own
+// transaction.
 type txBeginner interface {
 	Begin(ctx context.Context) (pgx.Tx, error)
 }
@@ -214,6 +215,8 @@ func beginner(db DB) txBeginner {
 	return noBegin{}
 }
 
+// noBegin is the txBeginner of a DB that cannot begin transactions. Its Begin
+// returns an error that says which types Migrate accepts.
 type noBegin struct{}
 
 func (noBegin) Begin(context.Context) (pgx.Tx, error) {

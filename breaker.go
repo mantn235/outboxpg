@@ -22,6 +22,16 @@ type breaker struct {
 	delay time.Duration
 }
 
+// failureKey is what a failure counts against when the breaker counts failed
+// keys: its key, or for an unkeyed message the message itself, so that each
+// unkeyed message counts on its own. The NUL prefix cannot occur in a key.
+func failureKey(f failure) string {
+	if f.r.msg.Key != "" {
+		return f.r.msg.Key
+	}
+	return "\x00" + f.r.msg.ID.String()
+}
+
 // updateBreaker reports whether this pass's plain errors belong to an outage.
 func (r *Relay) updateBreaker(ctx context.Context, b *breaker, probe bool, out *outcome) bool {
 	unavailable := false
@@ -31,11 +41,7 @@ func (r *Relay) updateBreaker(ctx context.Context, b *breaker, probe bool, out *
 		case classUnavailable:
 			unavailable = true
 		case classTransient:
-			k := f.r.msg.Key
-			if k == "" {
-				k = "\x00" + f.r.msg.ID.String() // unkeyed: each message counts on its own
-			}
-			failedKeys[k] = struct{}{}
+			failedKeys[failureKey(f)] = struct{}{}
 		}
 	}
 	outage := unavailable || (len(out.acked) == 0 && len(failedKeys) >= outageKeys)

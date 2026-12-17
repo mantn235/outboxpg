@@ -2,7 +2,7 @@ package outboxpg
 
 import (
 	"crypto/rand"
-	"crypto/sha1" // #nosec G505 -- UUIDv5 is defined over SHA-1 (RFC 9562 §5.5); not used for security.
+	"crypto/sha1"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -21,8 +21,8 @@ var ErrInvalidID = errors.New("outboxpg: invalid id")
 // do not use them to order messages.
 func NewID() ID {
 	var id ID
-	_, _ = rand.Read(id[:])              // crypto/rand.Read never returns an error since Go 1.24.
-	ms := uint64(time.Now().UnixMilli()) // #nosec G115 -- Unix milliseconds are positive until year 292,278,994.
+	randomBytes(id[:])
+	ms := uint64(time.Now().UnixMilli())
 	var ts [8]byte
 	binary.BigEndian.PutUint64(ts[:], ms)
 	copy(id[0:6], ts[2:8])
@@ -31,11 +31,17 @@ func NewID() ID {
 	return id
 }
 
+// randomBytes fills b from crypto/rand, whose Read never returns an error
+// and always fills b entirely.
+func randomBytes(b []byte) {
+	_, _ = rand.Read(b)
+}
+
 // DeterministicID returns the UUIDv5 of name in namespace. Producers that may
 // replay the same logical event, such as an import job, use it so that the
 // replayed message keeps the identity consumers deduplicate on.
 func DeterministicID(namespace ID, name string) ID {
-	h := sha1.New() // #nosec G401 -- required by UUIDv5.
+	h := sha1.New()
 	h.Write(namespace[:])
 	h.Write([]byte(name))
 	var id ID
@@ -69,6 +75,7 @@ func ParseID(s string) (ID, error) {
 	return id, nil
 }
 
+// fromHex returns the value of one hexadecimal digit, in either case.
 func fromHex(c byte) (byte, bool) {
 	switch {
 	case c >= '0' && c <= '9':

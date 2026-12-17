@@ -183,4 +183,5 @@ func (o *Outbox) Stats(ctx context.Context, db DB) (Stats, error) {
 	return s, nil
 }
 
+// seconds converts a count of seconds, as PostgreSQL extract(epoch) returns it, to a Duration.
 func seconds(f float64) time.Duration { return time.Duration(f * float64(time.Second)) }
