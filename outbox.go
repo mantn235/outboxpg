@@ -19,7 +19,7 @@ const DefaultSchema = "outboxpg"
 // DefaultLockClass is the advisory lock namespace used when Config.LockClass
 // is zero. Producers lock pg_advisory_xact_lock(LockClass, hash(key)); the
 // two-argument form never collides with the application's single-bigint locks.
-const DefaultLockClass int32 = defaultLockClassBits
+const DefaultLockClass int32 = 0x6f627067 // "obpg" in ASCII
 
 // schemaName matches the schema names that New accepts: an unquoted lowercase
 // PostgreSQL identifier of at most 63 bytes, so it never needs quoting rules.

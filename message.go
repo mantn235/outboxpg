@@ -26,12 +26,11 @@ type Message struct {
 
 // Hard limits that the schema enforces regardless of configuration.
 const (
-	maxKeyBytes          = 255
-	maxTypeBytes         = 128
-	hardMaxPayloadBytes  = 16 << 20
-	hardMaxKeysPerCall   = 10_000
-	maxLastErrorBytes    = 2048
-	defaultLockClassBits = 0x6f627067 // "obpg"
+	maxKeyBytes         = 255
+	maxTypeBytes        = 128
+	hardMaxPayloadBytes = 16 << 20
+	hardMaxKeysPerCall  = 10_000
+	maxLastErrorBytes   = 2048
 )
 
 // Limits bound what one Enqueue call accepts. A zero field takes its default.
