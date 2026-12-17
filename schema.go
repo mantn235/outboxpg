@@ -27,6 +27,8 @@ const schemaVersion = 1
 //   - leader is UNLOGGED: a crash or failover empties it and forces an election.
 //   - enqueue() takes the per-key locks in the order given and inserts in input
 //     order, in one round trip for both pgx and database/sql.
+//   - enqueue() pins search_path to pg_catalog, pg_temp, so a caller's
+//     search_path cannot shadow the functions, casts and operators it uses.
 const migrationV1 = `
 CREATE SEQUENCE __S__.seq AS bigint CACHE 1;
 
@@ -68,7 +70,9 @@ CREATE UNLOGGED TABLE __S__.leader (
 CREATE FUNCTION __S__.enqueue(
   lock_class int4, lock_keys int4[],
   ids text[], keys text[], types text[], headers text[], payloads bytea[])
-RETURNS void LANGUAGE plpgsql AS $fn$
+RETURNS void LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $fn$
 DECLARE
   h int4;
 BEGIN

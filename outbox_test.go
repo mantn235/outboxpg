@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -288,6 +289,36 @@ func TestEnqueueNoDeadlockAcrossKeyOrders(t *testing.T) {
 func TestQuotedSchemaAndLockClass(t *testing.T) {
 	o := newOutbox(t, Config{Schema: "obtest_" + randomSchema()[7:] + "_x", LockClass: 12345})
 	enqueue(t, o, msg("k", "p"))
+	if n := count(t, o, "key = 'k'"); n != 1 {
+		t.Fatalf("rows = %d", n)
+	}
+}
+
+// TestEnqueuePinsSearchPath checks that enqueue() carries its own
+// search_path, and that Enqueue works when the caller's search_path puts
+// another schema before pg_catalog.
+func TestEnqueuePinsSearchPath(t *testing.T) {
+	pool := needDB(t)
+	o := newOutbox(t, Config{})
+	var config []string
+	err := pool.QueryRow(t.Context(),
+		"SELECT p.proconfig FROM pg_catalog.pg_proc p WHERE p.oid = $1::regprocedure",
+		o.qschema+".enqueue(int4, int4[], text[], text[], text[], text[], bytea[])").Scan(&config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"search_path=pg_catalog, pg_temp"}; !slices.Equal(config, want) {
+		t.Fatalf("proconfig = %q, want %q", config, want)
+	}
+	err = pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(t.Context(), "SET LOCAL search_path = "+o.qschema+", pg_catalog"); err != nil {
+			return err
+		}
+		return o.Enqueue(t.Context(), tx, msg("k", "p"))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if n := count(t, o, "key = 'k'"); n != 1 {
 		t.Fatalf("rows = %d", n)
 	}
