@@ -33,6 +33,8 @@ Why this gives I1: transactions that enqueue for the same key hold its lock unti
 
 Why advisory locks rather than a row lock on a keys table: no extra table, no extra write per message, no bloat. The two-argument form, with its own class (`0x6f627067`), never collides with the application's single-`bigint` advisory locks.
 
+The class comes from each process's `Config.LockClass` and is passed to `enqueue()` as an argument; it is not stored in the schema. I1 therefore holds only while every producer of a schema uses the same class. Two producers with different classes take different locks for the same key, so neither waits, and a higher `seq` can commit while a lower one is still open. Nothing detects the mismatch today.
+
 The sequence uses `CACHE 1`. Cached sequence values interleave across sessions, which is harmless for correctness but makes `seq` order further from commit order across keys, and makes the measurements harder to reason about.
 
 **Measured cost.** At 8 clients, three 10-second pgbench runs, same session:

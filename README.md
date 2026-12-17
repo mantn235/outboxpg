@@ -169,6 +169,7 @@ Throughput per key is bounded by 1 / broker ack latency, because each message wa
 - **REPEATABLE READ and SERIALIZABLE:** a transaction that waited on another's key lock may fail with a serialization error when it then touches the rows that transaction changed. That is normal for those levels; retry as you already do.
 - **Duplicates on failover are bounded by one read window, not by the publishes in flight.** Acknowledged rows are deleted at the end of each pass, in one statement, so a leader that crashes mid-pass leaves them to be published again. Measured: 112–124 duplicates when a leader with 800 pending messages was killed with `kill -9`. A smaller `ReadWindow` lowers the bound and costs throughput.
 - **`Wake` is local.** It starts a pass only in the relay of the same process. With several replicas, an event committed on a standby replica after an idle period waits for the leader's next poll: measured 4.5–4.8 s with a 5 s `IdleInterval`, and 0.5–0.8 s with the 1 s default.
+- **`LockClass` must match across producers.** Every process that enqueues into one schema must use the same `Config.LockClass`; leave it at the default unless another component already uses that class. The value is not stored in the database, so a mismatch is not detected: transactions with different classes do not wait for each other, and a key can be published out of order. The relay does not use it for delivery. To change it, stop every producer of the schema first.
 - **Not yet verified:** PgBouncer transaction mode, and a soak test with real brokers.
 
 ## Compatibility
