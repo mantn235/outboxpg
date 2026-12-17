@@ -549,3 +549,26 @@ func TestRelayDelayedKeyDoesNotStarveOthers(t *testing.T) {
 		t.Fatalf("hot order broken: first %s last %s", got[0], got[199])
 	}
 }
+
+// idleCap is the IdleInterval of TestRelayIdleWaitIsCapped.
+const idleCap = 300 * time.Millisecond
+
+// TestRelayIdleWaitIsCapped checks the bound that Wake's documentation
+// promises for a commit in another process: after an idle period, the leader
+// finds a new message within about IdleInterval, without any Wake.
+func TestRelayIdleWaitIsCapped(t *testing.T) {
+	o := newOutbox(t, Config{})
+	rec := newRecorder(t, nil)
+	cfg := fastRelay(nil)
+	cfg.PollInterval, cfg.IdleInterval = 10*time.Millisecond, idleCap
+	r := newRelay(t, o, rec, cfg)
+	runRelay(t, r)
+	waitFor(t, 15*time.Second, "leader", func() bool { return r.Status().Leader })
+	time.Sleep(5 * idleCap)
+	start := time.Now()
+	enqueue(t, o, msg("k", "1"))
+	waitFor(t, 15*time.Second, "delivery", func() bool { return rec.n() == 1 })
+	if d := time.Since(start); d > idleCap+500*time.Millisecond {
+		t.Fatalf("delivery took %v after idle, want about IdleInterval (%v)", d, idleCap)
+	}
+}
