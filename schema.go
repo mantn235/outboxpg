@@ -230,6 +230,12 @@ func (o *Outbox) migrate(ctx context.Context, db DB, ms []migration) error {
 	if _, err = tx.Exec(ctx, "SELECT pg_catalog.pg_advisory_xact_lock($1::int4, $2::int4)", migrateLockClass, lockHash(o.schema)); err != nil {
 		return fmt.Errorf("outboxpg: migrate: %w", err)
 	}
+	// SET LOCAL outlives a released savepoint, so when db is the caller's
+	// transaction, the previous lock_timeout is put back before commit.
+	var prevLockTimeout string
+	if err = tx.QueryRow(ctx, "SELECT pg_catalog.current_setting('lock_timeout')").Scan(&prevLockTimeout); err != nil {
+		return fmt.Errorf("outboxpg: migrate: %w", err)
+	}
 	if _, err = tx.Exec(ctx, "SET LOCAL lock_timeout = '"+migrateLockTimeout+"'"); err != nil {
 		return fmt.Errorf("outboxpg: migrate: %w", err)
 	}
@@ -251,6 +257,9 @@ func (o *Outbox) migrate(ctx context.Context, db DB, ms []migration) error {
 		if _, err = tx.Exec(ctx, o.render(m.sql)); err != nil {
 			return fmt.Errorf("outboxpg: migrate to v%d: %w", m.version, err)
 		}
+	}
+	if _, err = tx.Exec(ctx, "SELECT pg_catalog.set_config('lock_timeout', $1, true)", prevLockTimeout); err != nil {
+		return fmt.Errorf("outboxpg: migrate: %w", err)
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return fmt.Errorf("outboxpg: migrate commit: %w", err)

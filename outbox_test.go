@@ -173,6 +173,39 @@ func TestSchemaCompatibility(t *testing.T) {
 	}
 }
 
+// TestMigrateInCallerTransaction checks that Migrate inside the caller's
+// transaction leaves that transaction's lock_timeout as it was.
+func TestMigrateInCallerTransaction(t *testing.T) {
+	pool := needDB(t)
+	o, err := New(Config{Schema: randomSchema()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+o.qschema+" CASCADE") })
+	err = pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
+		if _, setErr := tx.Exec(t.Context(), "SET LOCAL lock_timeout = '7s'"); setErr != nil {
+			return setErr
+		}
+		if migErr := o.Migrate(t.Context(), tx); migErr != nil {
+			return migErr
+		}
+		var got string
+		if readErr := tx.QueryRow(t.Context(), "SELECT current_setting('lock_timeout')").Scan(&got); readErr != nil {
+			return readErr
+		}
+		if got != "7s" {
+			return fmt.Errorf("lock_timeout after Migrate = %q, want 7s", got)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.checkSchema(t.Context(), pool); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestMigrateLockTimeout runs a migration that alters messages while another
 // transaction reads the table. The migration must give up its lock wait after
 // migrateLockTimeout, so a producer queued behind it waits at most that long,
