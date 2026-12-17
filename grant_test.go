@@ -32,12 +32,13 @@ func poolAs(t *testing.T, role string) *pgxpool.Pool {
 // TestLeastPrivilegeRoles runs everything under the roles GrantSQL prepares:
 // the producer role can enqueue and nothing else; the relay role runs the
 // whole relay, including its failure paths, and every operator call.
-func TestLeastPrivilegeRoles(t *testing.T) {
+// createRoles creates NOLOGIN roles that the test user may SET ROLE to, and
+// drops them when the test ends. It skips the test when the test user cannot
+// create roles.
+func createRoles(t *testing.T, names ...string) {
+	t.Helper()
 	pool := needDB(t)
-	o := newOutbox(t, Config{})
-	suffix := o.schema[len("obtest_"):]
-	producer, relay := "obp_"+suffix, "obr_"+suffix
-	for _, r := range []string{producer, relay} {
+	for _, r := range names {
 		if _, err := pool.Exec(t.Context(), "CREATE ROLE "+pgx.Identifier{r}.Sanitize()+" NOLOGIN"); err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "42501" {
@@ -54,6 +55,14 @@ func TestLeastPrivilegeRoles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func TestLeastPrivilegeRoles(t *testing.T) {
+	pool := needDB(t)
+	o := newOutbox(t, Config{})
+	suffix := o.schema[len("obtest_"):]
+	producer, relay, other := "obp_"+suffix, "obr_"+suffix, "obo_"+suffix
+	createRoles(t, producer, relay, other)
 	if _, err := pool.Exec(t.Context(), o.GrantSQL(producer, relay)); err != nil {
 		t.Fatal(err)
 	}
@@ -73,6 +82,20 @@ func TestLeastPrivilegeRoles(t *testing.T) {
 	}
 	if _, err = prod.Exec(ctx, o.render("DELETE FROM __S__.messages")); err == nil {
 		t.Fatal("the producer role can delete messages")
+	}
+	if _, err = prod.Exec(ctx, o.render("INSERT INTO __S__.messages (message_id, type, payload) VALUES (gen_random_uuid(), 't', 'x')")); !isPermissionDenied(err) {
+		t.Fatalf("the producer role inserted past enqueue(): %v", err)
+	}
+
+	// A role with USAGE on the schema but no grant of its own must not be able
+	// to call the definer function: EXECUTE is not left to PUBLIC.
+	if _, err = pool.Exec(ctx, o.render("GRANT USAGE ON SCHEMA __S__ TO "+pgx.Identifier{other}.Sanitize())); err != nil {
+		t.Fatal(err)
+	}
+	stranger := poolAs(t, other)
+	err = pgx.BeginFunc(ctx, stranger, func(tx pgx.Tx) error { return o.Enqueue(ctx, tx, msg("s", "1")) })
+	if !isPermissionDenied(err) {
+		t.Fatalf("a role without EXECUTE enqueued: %v", err)
 	}
 
 	// A relay run with the producer role lacks its privileges: Run must
@@ -122,4 +145,92 @@ func TestLeastPrivilegeRoles(t *testing.T) {
 	if err := o.ForceResign(ctx, rel); err != nil {
 		t.Fatalf("ForceResign as relay role: %v", err)
 	}
+}
+
+// TestUpgradeRevokesDirectInsert upgrades a version 1 schema whose producer
+// was granted INSERT on messages, as GrantSQL of v0.1 did. After the upgrade
+// the producer must still enqueue, and must no longer insert directly.
+func TestUpgradeRevokesDirectInsert(t *testing.T) {
+	pool := needDB(t)
+	o, err := New(Config{Schema: randomSchema()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+o.qschema+" CASCADE") })
+	if err = o.migrateWith(t.Context(), pool, migrations[:1]); err != nil {
+		t.Fatal(err)
+	}
+	producer := "obp_" + o.schema[len("obtest_"):]
+	createRoles(t, producer)
+	p := pgx.Identifier{producer}.Sanitize()
+	v1Grants := o.render("GRANT USAGE ON SCHEMA __S__ TO " + p + "; GRANT INSERT ON __S__.messages TO " + p +
+		"; GRANT USAGE ON SEQUENCE __S__.seq TO " + p +
+		"; GRANT EXECUTE ON FUNCTION __S__.enqueue(int4, int4[], text[], text[], text[], text[], bytea[]) TO " + p +
+		"; GRANT INSERT ON __S__.messages TO PUBLIC")
+	if _, err = pool.Exec(t.Context(), v1Grants); err != nil {
+		t.Fatal(err)
+	}
+	if err = o.Migrate(t.Context(), pool); err != nil {
+		t.Fatal(err)
+	}
+	var inserters []string
+	rows, err := pool.Query(t.Context(), `SELECT CASE a.grantee WHEN 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END
+  FROM pg_class c, aclexplode(c.relacl) a
+ WHERE c.oid = $1::regclass AND a.privilege_type = 'INSERT' AND a.grantee <> c.relowner`, o.qschema+".messages")
+	if err == nil {
+		inserters, err = pgx.CollectRows(rows, pgx.RowTo[string])
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inserters) != 0 {
+		t.Fatalf("roles that may still insert into messages: %q", inserters)
+	}
+	prod := poolAs(t, producer)
+	if err = pgx.BeginFunc(t.Context(), prod, func(tx pgx.Tx) error { return o.Enqueue(t.Context(), tx, msg("k", "1")) }); err != nil {
+		t.Fatalf("producer enqueue after the upgrade: %v", err)
+	}
+}
+
+// TestNonSuperuserOwner runs the setup the documentation asks for: a schema
+// owned by a role that is not a superuser, which runs Migrate and GrantSQL,
+// and a producer that enqueues through the definer function.
+func TestNonSuperuserOwner(t *testing.T) {
+	pool := needDB(t)
+	o, err := New(Config{Schema: randomSchema()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+o.qschema+" CASCADE") })
+	suffix := o.schema[len("obtest_"):]
+	owner, producer, relay := "obw_"+suffix, "obp_"+suffix, "obr_"+suffix
+	createRoles(t, owner, producer, relay)
+	if _, err = pool.Exec(t.Context(), "GRANT CREATE ON DATABASE "+pgx.Identifier{testPool.Config().ConnConfig.Database}.Sanitize()+" TO "+pgx.Identifier{owner}.Sanitize()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), "REVOKE CREATE ON DATABASE "+pgx.Identifier{testPool.Config().ConnConfig.Database}.Sanitize()+" FROM "+pgx.Identifier{owner}.Sanitize())
+	})
+	var super bool
+	own := poolAs(t, owner)
+	if err = own.QueryRow(t.Context(), "SELECT rolsuper FROM pg_roles WHERE rolname = current_user").Scan(&super); err != nil || super {
+		t.Fatalf("owner is superuser=%v (%v)", super, err)
+	}
+	if err = o.Migrate(t.Context(), own); err != nil {
+		t.Fatalf("Migrate as owner: %v", err)
+	}
+	if _, err = own.Exec(t.Context(), o.GrantSQL(producer, relay)); err != nil {
+		t.Fatalf("GrantSQL as owner: %v", err)
+	}
+	prod := poolAs(t, producer)
+	if err = pgx.BeginFunc(t.Context(), prod, func(tx pgx.Tx) error { return o.Enqueue(t.Context(), tx, msg("k", "1"), msg("k", "2")) }); err != nil {
+		t.Fatalf("producer enqueue: %v", err)
+	}
+	rec := newRecorder(t, nil)
+	r, err := o.NewRelay(poolAs(t, relay), rec, fastRelay(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runRelay(t, r)
+	waitFor(t, 15*time.Second, "both delivered", func() bool { return rec.n() == 2 })
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,7 +13,7 @@ import (
 )
 
 // schemaVersion is the schema this build reads and writes.
-const schemaVersion = 1
+const schemaVersion = 2
 
 // migrationV1 creates every object. __S__ is replaced by the quoted schema.
 //
@@ -89,6 +90,69 @@ END
 $fn$;
 `
 
+// migrationV2 makes the schema own the producer's invariant I1
+// (docs/DESIGN.md §3):
+//   - enqueue() takes its key locks in the class recorded here, __LOCKCLASS__,
+//     the LockClass of the Outbox that ran the migration. Its lock_class
+//     argument stays in the signature, so builds of schema version 1 still
+//     call it, and is ignored: producers configured with different classes
+//     can no longer miss each other's locks.
+//   - enqueue() runs as SECURITY DEFINER, as the schema owner, so a producer
+//     needs no privilege on the tables. INSERT on messages is revoked from
+//     every role but the owner, so enqueue() is the only way in, and its
+//     locks cannot be skipped. EXECUTE is revoked from PUBLIC: PostgreSQL
+//     grants it by default, and a definer function must not be callable by
+//     every role. Its search_path is pinned, as the documentation of SECURITY
+//     DEFINER requires, and it builds no dynamic SQL.
+//   - schema_version records min_reader (docs/DESIGN.md §9.1). Builds of
+//     schema version 1 run correctly on version 2: they call enqueue() the
+//     same way and read the same tables, so min_reader stays 1.
+const migrationV2 = `
+ALTER TABLE __S__.schema_version
+  ADD COLUMN min_reader integer NOT NULL DEFAULT 1 CHECK (min_reader >= 1);
+
+CREATE OR REPLACE FUNCTION __S__.enqueue(
+  lock_class int4, lock_keys int4[],
+  ids text[], keys text[], types text[], headers text[], payloads bytea[])
+RETURNS void LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $fn$
+DECLARE
+  h int4;
+BEGIN
+  FOREACH h IN ARRAY lock_keys LOOP
+    PERFORM pg_catalog.pg_advisory_xact_lock((__LOCKCLASS__)::int4, h);
+  END LOOP;
+  INSERT INTO __S__.messages (message_id, key, type, headers, payload)
+  SELECT u.id::uuid, u.key, u.type, u.headers::jsonb, u.payload
+  FROM unnest(ids, keys, types, headers, payloads)
+       WITH ORDINALITY AS u(id, key, type, headers, payload, ord)
+  ORDER BY u.ord;
+END
+$fn$;
+
+REVOKE EXECUTE ON FUNCTION __S__.enqueue(int4, int4[], text[], text[], text[], text[], bytea[]) FROM PUBLIC;
+
+DO $do$
+DECLARE
+  role_name text;
+BEGIN
+  FOR role_name IN
+    SELECT CASE a.grantee WHEN 0 THEN 'PUBLIC'
+                          ELSE pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(a.grantee)) END
+      FROM pg_catalog.pg_class c, pg_catalog.aclexplode(c.relacl) a
+     WHERE c.oid = '__S__.messages'::pg_catalog.regclass
+       AND a.privilege_type = 'INSERT' AND a.grantee <> c.relowner
+  LOOP
+    EXECUTE 'REVOKE INSERT ON __S__.messages FROM ' || role_name;
+  END LOOP;
+END
+$do$;
+
+INSERT INTO __S__.schema_version (version, min_reader) VALUES (2, 1);
+`
+
 // migration is one schema version. sql creates it from the previous version
 // and records its row in schema_version; __S__ stands for the quoted schema.
 // minReader is the lowest build schema version that still runs correctly on
@@ -104,6 +168,7 @@ type migration struct {
 // schemaVersion.
 var migrations = []migration{
 	{version: 1, minReader: 1, sql: migrationV1 + "INSERT INTO __S__.schema_version (version) VALUES (1);\n"},
+	{version: 2, minReader: 1, sql: migrationV2},
 }
 
 // sqlBootstrap creates the schema and the version table, which every
@@ -146,8 +211,12 @@ func (o *Outbox) MigrationSQL(version int) (string, error) {
 	return "", fmt.Errorf("%w: this build has no migration %d (it knows 1 to %d)", ErrSchemaVersion, version, schemaVersion)
 }
 
-// render puts the quoted schema in place of every __S__ in sql.
-func (o *Outbox) render(sql string) string { return strings.ReplaceAll(sql, "__S__", o.qschema) }
+// render puts the quoted schema in place of every __S__ in sql, and the lock
+// class, as a decimal literal, in place of every __LOCKCLASS__.
+func (o *Outbox) render(sql string) string {
+	sql = strings.ReplaceAll(sql, "__LOCKCLASS__", strconv.Itoa(int(o.lockClass)))
+	return strings.ReplaceAll(sql, "__S__", o.qschema)
+}
 
 // migrateLockClass is the advisory lock class of Migrate, "obpm" in ASCII.
 // Migrate locks (migrateLockClass, hash of the schema name), so callers for
@@ -353,18 +422,20 @@ func (noBegin) Begin(context.Context) (pgx.Tx, error) {
 }
 
 // GrantSQL returns the statements that give two existing roles the least
-// privileges they need: producer may call Enqueue, and relay may run a Relay
-// and the operator functions (ListDead, Requeue, Discard, ForceResign, Stats).
-// Neither role needs to own the schema or to be a superuser. Run it as the
-// schema owner after Migrate. Role names are quoted, so pass them exactly as
-// they are named in the database.
+// privileges they need on the latest schema version: producer may call
+// Enqueue and nothing else, and relay may run a Relay and the operator
+// functions (ListDead, Requeue, Discard, ForceResign, Stats). Neither role
+// needs to own the schema or to be a superuser. Run it as the schema owner
+// after every Migrate that changes the version; it is idempotent. Role names
+// are quoted, so pass them exactly as they are named in the database.
+//
+// The producer needs no privilege on the tables: enqueue() runs as the
+// schema owner. The owner must not be a superuser.
 func (o *Outbox) GrantSQL(producer, relay string) string {
 	p := pgx.Identifier{producer}.Sanitize()
 	r := pgx.Identifier{relay}.Sanitize()
 	return o.render(strings.Join([]string{
 		"GRANT USAGE ON SCHEMA __S__ TO " + p + ", " + r,
-		"GRANT INSERT ON __S__.messages TO " + p,
-		"GRANT USAGE ON SEQUENCE __S__.seq TO " + p,
 		"GRANT EXECUTE ON FUNCTION __S__.enqueue(int4, int4[], text[], text[], text[], text[], bytea[]) TO " + p,
 		"GRANT SELECT, UPDATE, DELETE ON __S__.messages TO " + r,
 		"GRANT SELECT, INSERT, DELETE ON __S__.holds, __S__.delays TO " + r,

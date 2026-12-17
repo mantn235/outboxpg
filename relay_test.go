@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 	"uuid"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // newRelay returns a relay of o on testPool, and fails the test on error.
@@ -452,6 +454,43 @@ func TestForceResignFencesTheLeader(t *testing.T) {
 	waitFor(t, 15*time.Second, "delivery", func() bool { return rec.n() == 1 })
 }
 
+// TestRelayStopsWhenSchemaChanges migrates the schema, while a relay leads,
+// to a version that does not admit this build. The leader must notice at its
+// next renewal, release the lease, and Run must return ErrSchemaVersion.
+func TestRelayStopsWhenSchemaChanges(t *testing.T) {
+	o := newOutbox(t, Config{})
+	ev := &events{}
+	r := newRelay(t, o, newRecorder(t, nil), fastRelay(ev))
+	done := make(chan error, 1)
+	go func() { done <- r.Run(t.Context()) }()
+	waitFor(t, 15*time.Second, "leader", func() bool { return r.Status().Leader })
+
+	newer := schemaVersion + 1
+	if _, err := testPool.Exec(t.Context(), o.render(fmt.Sprintf(
+		"INSERT INTO __S__.schema_version (version, min_reader) VALUES (%d, %d)", newer, newer))); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrSchemaVersion) {
+			t.Fatalf("Run returned %v, want ErrSchemaVersion", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not stop after the schema changed")
+	}
+	var live bool
+	if err := testPool.QueryRow(t.Context(), o.render(
+		"SELECT count(*) > 0 FROM __S__.leader WHERE expires_at > now()")).Scan(&live); err != nil {
+		t.Fatal(err)
+	}
+	if live {
+		t.Fatal("the relay kept its lease after stopping")
+	}
+	if !ev.has(EventLeaderLost) {
+		t.Fatal("no EventLeaderLost")
+	}
+}
+
 // A relay holding a stale term cannot change rows: every failure-path write
 // carries the lease guard.
 func TestStaleTermWritesAreRejected(t *testing.T) {
@@ -463,7 +502,8 @@ func TestStaleTermWritesAreRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	var term int64
-	if err := testPool.QueryRow(ctx, o.q.acquire, "me", int64(time.Minute/time.Microsecond)).Scan(&term); err != nil {
+	var st schemaState
+	if err := testPool.QueryRow(ctx, o.q.acquire, "me", int64(time.Minute/time.Microsecond)).Scan(&term, &st.version, &st.minReader); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
@@ -486,8 +526,8 @@ func TestStaleTermWritesAreRejected(t *testing.T) {
 	if tag, _ := testPool.Exec(ctx, o.q.retry, seq, int64(0), "e", "me", term); tag.RowsAffected() != 1 {
 		t.Fatal("the current leader's write was rejected")
 	}
-	if err := testPool.QueryRow(ctx, o.q.acquire, "other", int64(time.Minute/time.Microsecond)).Scan(&term); err == nil {
-		t.Fatal("a second holder acquired a live lease")
+	if err := testPool.QueryRow(ctx, o.q.acquire, "other", int64(time.Minute/time.Microsecond)).Scan(&term, &st.version, &st.minReader); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("a second holder's acquire: %v, want no row", err)
 	}
 }
 

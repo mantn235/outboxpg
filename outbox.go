@@ -17,7 +17,7 @@ import (
 const DefaultSchema = "outboxpg"
 
 // DefaultLockClass is the advisory lock namespace used when Config.LockClass
-// is zero. Producers lock pg_advisory_xact_lock(LockClass, hash(key)); the
+// is zero. Producers lock pg_advisory_xact_lock(class, hash(key)); the
 // two-argument form never collides with the application's single-bigint locks.
 const DefaultLockClass int32 = 0x6f627067 // "obpg" in ASCII
 
@@ -33,11 +33,14 @@ type Config struct {
 	// LockClass namespaces the per-key advisory locks. Default DefaultLockClass.
 	// Change it only if another component already uses this class.
 	//
-	// Every process that enqueues into the same schema must use the same
-	// LockClass. The value is not stored in the database, so a mismatch is not
-	// detected: transactions with different classes do not wait for each
-	// other, and one key can commit out of seq order and be published out of
-	// order. To change it, stop every producer of the schema first.
+	// Migrate records the LockClass of the Outbox that runs it in the schema,
+	// when it creates schema version 2; from then on every producer locks in
+	// that class, and the LockClass of a producer's own Config is ignored.
+	// Run that Migrate with the LockClass your producers used before. On a
+	// schema still at version 1, every producer must use the same LockClass:
+	// with different classes, transactions do not wait for each other, and a
+	// key can be published out of order. Changing the class of a version 2
+	// schema is not supported.
 	LockClass int32
 	// Limits bound one Enqueue call.
 	Limits Limits
