@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"runtime"
 	"strconv"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"uuid"
 )
 
 // newRelay returns a relay of o on testPool, and fails the test on error.
@@ -61,7 +61,7 @@ func TestRelayDeliversInOrderAndDeletes(t *testing.T) {
 		}
 	}
 	for _, d := range rec.deliveries() {
-		if d.Attempt != 1 || d.ID.IsZero() || d.Type != "test.event" || d.EnqueuedAt.IsZero() {
+		if d.Attempt != 1 || (d.ID == uuid.UUID{}) || d.Type != "test.event" || d.EnqueuedAt.IsZero() {
 			t.Fatalf("bad delivery %+v", d)
 		}
 	}
@@ -168,7 +168,7 @@ func TestRelayDeadHoldsKeyOthersFlow(t *testing.T) {
 		t.Fatalf("stats = %+v", st)
 	}
 
-	if err := o.Requeue(t.Context(), testPool, "a", NewID()); !errors.Is(err, ErrNotDead) {
+	if err := o.Requeue(t.Context(), testPool, "a", uuid.NewV7()); !errors.Is(err, ErrNotDead) {
 		t.Fatalf("requeue unknown id: %v", err)
 	}
 	if err := o.Requeue(t.Context(), testPool, "b", dead[0].ID); !errors.Is(err, ErrNotDead) {
@@ -308,61 +308,6 @@ func TestRelayPanickingPublisherIsAnError(t *testing.T) {
 	waitFor(t, 15*time.Second, "delivery", func() bool { return rec.n() == 1 })
 	if a := rec.deliveries()[0].Attempt; a != 2 {
 		t.Fatalf("attempt = %d", a)
-	}
-}
-
-// chainRec is a ChainPublisher that records each chain's payloads, then
-// publishes the chain one by one through the recorder. fail, if set, can end
-// a chain at index i with an error.
-type chainRec struct {
-	*recorder
-	mu     sync.Mutex
-	chains [][]string
-	fail   func(i int, d Delivery) error
-}
-
-// PublishChain records ds and returns how many of them were published.
-func (c *chainRec) PublishChain(ctx context.Context, ds []Delivery) (int, error) {
-	var ps []string
-	for _, d := range ds {
-		ps = append(ps, string(d.Payload))
-	}
-	c.mu.Lock()
-	c.chains = append(c.chains, ps)
-	c.mu.Unlock()
-	for i, d := range ds {
-		if c.fail != nil {
-			if err := c.fail(i, d); err != nil {
-				return i, err
-			}
-		}
-		if err := c.Publish(ctx, d); err != nil {
-			return i, err
-		}
-	}
-	return len(ds), nil
-}
-
-func TestRelayChainPublisherPartialAck(t *testing.T) {
-	o := newOutbox(t, Config{})
-	enqueue(t, o, msg("a", "1"), msg("a", "2"), msg("a", "3"), msg("a", "4"))
-	var once atomic.Bool
-	c := &chainRec{recorder: newRecorder(t, nil)}
-	c.fail = func(_ int, d Delivery) error {
-		if string(d.Payload) == "3" && once.CompareAndSwap(false, true) {
-			return errors.New("broker hiccup")
-		}
-		return nil
-	}
-	runRelay(t, newRelay(t, o, c, fastRelay(nil)))
-	waitFor(t, 15*time.Second, "deliveries", func() bool { return c.n() == 4 })
-	if got := perKeyPayloads(c.deliveries())["a"]; fmt.Sprint(got) != "[1 2 3 4]" {
-		t.Fatalf("order = %v", got)
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if fmt.Sprint(c.chains[0]) != "[1 2 3 4]" || fmt.Sprint(c.chains[len(c.chains)-1]) != "[3 4]" {
-		t.Fatalf("chains = %v", c.chains)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -88,7 +89,7 @@ func TestEnqueueCommitRollbackAndOrder(t *testing.T) {
 		t.Fatalf("rolled back message visible: %d", n)
 	}
 
-	id := NewID()
+	id := uuid.NewV7()
 	m := msg("a", "1")
 	m.ID = id
 	m.Headers = map[string]string{"trace": "abc"}

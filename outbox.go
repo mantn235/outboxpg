@@ -8,6 +8,7 @@ import (
 	"hash/fnv"
 	"regexp"
 	"slices"
+	"uuid"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -136,8 +137,8 @@ func (o *Outbox) enqueueArgs(msgs []Message) ([]any, error) {
 	for i := range msgs {
 		m := &msgs[i]
 		id := m.ID
-		if id.IsZero() {
-			id = NewID()
+		if id == (uuid.UUID{}) {
+			id = uuid.NewV7()
 		}
 		ids[i] = id.String()
 		keys[i] = m.Key

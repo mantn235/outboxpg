@@ -2,7 +2,6 @@ package outboxpg
 
 import (
 	"context"
-	"log/slog"
 	"time"
 )
 
@@ -50,14 +49,12 @@ func (r *Relay) updateBreaker(ctx context.Context, b *breaker, probe bool, out *
 	case outage && !b.open:
 		b.open, b.delay = true, breakerMinDelay
 		r.emit(ctx, Event{Kind: EventBreakerOpened})
-		r.log(ctx, slog.LevelWarn, "outboxpg: destination outage detected; pausing delivery")
 	case outage || (probe && len(failedKeys) > 0):
 		b.delay = min(b.delay*2, breakerMaxDelay)
 		outage = true
 	case b.open && len(out.acked) > 0:
 		b.open, b.delay = false, 0
 		r.emit(ctx, Event{Kind: EventBreakerClosed})
-		r.log(ctx, slog.LevelInfo, "outboxpg: destination recovered; resuming delivery")
 	}
 	return outage
 }

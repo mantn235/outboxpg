@@ -9,9 +9,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `Outbox.Enqueue` (pgx) and `Outbox.EnqueueSQL` (`database/sql` with the pgx stdlib driver): append messages in the caller's transaction, in one round trip, with a per-key advisory lock that makes per-key commit order hold.
 - `Relay`: an embedded relay with a database lease, term-fenced failure writes, a byte- and row-bounded read window, per-key sequential publishing with bounded concurrency, idle backoff and `Wake`.
 - Failure classes `Permanent`, `RetryAfter` and `Unavailable`; dead messages hold their key; a circuit breaker for broker outages.
-- `ChainPublisher` for destinations that keep the order of pipelined sends.
 - Operator API: `ListDead`, `Requeue`, `Discard`, `ForceResign`, `Stats`.
 - `Migrate` (idempotent, safe to run concurrently) and `SchemaSQL` for external migration tools. Schema version 1.
-- `ID`: UUIDv7 by default, `DeterministicID` (UUIDv5) for replays.
-- `Observer` events for metrics and tracing.
+- `Message.ID` is a standard library `uuid.UUID`; `Enqueue` assigns `uuid.NewV7()` when it is zero.
+- `Observer` events for metrics, tracing and logging.
 - `GrantSQL` for least-privilege producer and relay roles.

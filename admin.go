@@ -4,13 +4,14 @@ import (
 	"context"
 	"fmt"
 	"time"
+	"uuid"
 )
 
 // DeadMessage is a message that failed permanently or ran out of attempts.
 // When Key is not empty, the key is held: none of its later messages
 // (Followers) are published until the dead one is requeued or discarded.
 type DeadMessage struct {
-	ID         ID
+	ID         uuid.UUID
 	Key        string
 	Type       string
 	Attempts   int
@@ -39,7 +40,7 @@ func (o *Outbox) ListDead(ctx context.Context, db DB, limit int) ([]DeadMessage,
 			rows.Close()
 			return nil, fmt.Errorf("outboxpg: list dead: %w", err)
 		}
-		if d.ID, err = ParseID(id); err != nil {
+		if d.ID, err = uuid.Parse(id); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("outboxpg: list dead: %w", err)
 		}
@@ -83,7 +84,7 @@ func (o *Outbox) ListDead(ctx context.Context, db DB, limit int) ([]DeadMessage,
 // attempts reset, and releases the key. Order is kept: the message is still
 // ahead of its key's later messages. It returns ErrNotDead if no such dead
 // message exists. Pass an empty key for an unkeyed message.
-func (o *Outbox) Requeue(ctx context.Context, db DB, key string, id ID) error {
+func (o *Outbox) Requeue(ctx context.Context, db DB, key string, id uuid.UUID) error {
 	var n int64
 	var err error
 	if key == "" {
@@ -105,7 +106,7 @@ func (o *Outbox) Requeue(ctx context.Context, db DB, key string, id ID) error {
 // so its later messages flow again. This is the only way a message leaves the
 // outbox without being published. It returns ErrNotDead if no such dead
 // message exists. Pass an empty key for an unkeyed message.
-func (o *Outbox) Discard(ctx context.Context, db DB, key string, id ID) error {
+func (o *Outbox) Discard(ctx context.Context, db DB, key string, id uuid.UUID) error {
 	var n int64
 	var err error
 	if key == "" {

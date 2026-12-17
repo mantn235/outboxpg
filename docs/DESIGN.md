@@ -17,7 +17,7 @@ The whole design rests on one claim: **within a key, `seq` order is commit order
 | I1 | Within one key, if a row is visible, every lower-`seq` row of that key is visible (committed) too. | The producer lock (§3). |
 | I2 | One pass reads from one snapshot. | The read is a single statement. |
 | I3 | The read never hides a row that could block its key. A keyed row that is not yet due is returned and blocks its key in this pass; keys that are held or delayed are excluded whole. | The read query and `plan` (§4.2). |
-| I4 | Rows of one key in one pass are published sequentially, and the chain stops at its first failure. | `publishEach` / `publishChain`. |
+| I4 | Rows of one key in one pass are published sequentially, and the chain stops at its first failure. | `publishEach`. |
 | I5 | Only the current leader changes rows on the failure path. | Every retry, delay and dead write carries a lease guard on holder and term (§5). |
 
 From I1–I4: when the relay publishes row *r* of key *k*, every earlier row of *k* is visible (I1). It was either published and deleted, or it is in the same window ahead of *r* (I2, I3) and was published first (I4). Or it is held or delayed, and then *r* is not read at all (I3).
@@ -63,7 +63,7 @@ Delivered rows are **deleted**, never marked. Marking would leave the table grow
 
 1. **Read.** One statement: rows with `dead_at IS NULL`, excluding held keys and keys delayed into the future, plus unkeyed rows that are not due. It returns them in `seq` order, `LIMIT ReadWindow`, cut where the running payload size passes `MaxWindowBytes` (a window function). The first row is always kept, so a single large payload still makes progress. Each row carries `due = available_at <= now()`. All timing uses the **database clock**, never the relay's.
 2. **Plan.** Rows become chains: a keyed chain holds that key's due rows, in order, up to the first row that is not due. Each due unkeyed row is its own chain.
-3. **Publish.** Up to `MaxInFlightKeys` chains run at once; within a chain, one message at a time, or the whole chain through `ChainPublisher`. Each publish has its own `PublishTimeout`. A panic in the publisher is recovered and counts as an error.
+3. **Publish.** Up to `MaxInFlightKeys` chains run at once; within a chain, one message at a time. Each publish has its own `PublishTimeout`. A panic in the publisher is recovered and counts as an error.
 4. **Delete** the acknowledged rows by `seq`, in one statement, even if shutdown began meanwhile.
 5. **Record failures** in one batch: retry with backoff, delay, or dead (§6).
 

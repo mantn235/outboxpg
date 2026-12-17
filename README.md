@@ -57,7 +57,7 @@ err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 })
 
 // In every replica: one leads, the others stand by.
-relay, err := ob.NewRelay(pool, publisher, outboxpg.RelayConfig{Logger: slog.Default()})
+relay, err := ob.NewRelay(pool, publisher, outboxpg.RelayConfig{})
 go relay.Run(ctx) // returns nil when ctx is cancelled
 ```
 
@@ -86,7 +86,7 @@ The contract, in short:
 3. Pass `Delivery.ID` along so consumers can deduplicate.
 4. Honour `ctx`.
 
-The relay never calls `Publish` concurrently for the same key. Destinations that keep the order of pipelined sends can implement `ChainPublisher` to publish several messages of one key per round trip.
+The relay never calls `Publish` concurrently for the same key.
 
 ### Choosing the key
 
@@ -103,7 +103,7 @@ Use the aggregate id. `Enqueue` takes a transaction-scoped advisory lock per dis
 | Drop for good | `ob.Discard(ctx, pool, key, id)`: the only way a message leaves without being published. |
 | Unstick a leader | `ob.ForceResign(ctx, pool)`: the leader stops within `LeaseRenew`; a new one starts within `LeaseTTL`. |
 | Least-privilege roles | `ob.GrantSQL("app_producer", "app_relay")` returns the GRANTs: the producer may only append; the relay role runs the relay and the operator calls. Neither needs to own the schema. |
-| Metrics and tracing | `RelayConfig.Observer` receives an `Event` per publish, failure, dead message, pass, leadership change and breaker change. Events never carry payloads or headers. |
+| Metrics, tracing and logs | `RelayConfig.Observer` receives an `Event` per publish, failure, dead message, pass, leadership change and breaker change. Events never carry payloads or headers. It is the only hook: log from it ([example](example_test.go)). |
 
 Defaults: poll 250 ms, backing off to 5 s when idle (call `relay.Wake()` after a commit for lower latency); read window 1,000 rows or 32 MiB; 64 keys in flight; 20 attempts with jittered exponential backoff (100 ms up to 30 s); lease 10 s, renewed every 3 s; 10 s shutdown grace.
 
@@ -119,7 +119,7 @@ Measured on 2026-12-17 on a laptop (Apple M4, 10 cores; PostgreSQL 18.7, `fsync=
 | Relay allocations | about 21 allocations, about 2.1 KB per message |
 | Head read with 200k dead tuples held by a long transaction | about 8–10 ms per read, against 0.1 ms after vacuum. Delivery slows down; it does not stop. |
 
-Throughput per key is bounded by 1 / broker ack latency, because each message waits for the previous one of its key. That is the price of per-key order; `ChainPublisher` lifts it where the broker allows it.
+Throughput per key is bounded by 1 / broker ack latency, because each message waits for the previous one of its key. That is the price of per-key order. Pipelining several messages of one key per round trip is not offered: it would need a publisher contract for partial acknowledgement, and no measurement has shown the need yet.
 
 ## Limitations
 
@@ -132,7 +132,7 @@ Throughput per key is bounded by 1 / broker ack latency, because each message wa
 
 ## Compatibility
 
-- **Go:** 1.26 or newer, the two supported releases.
+- **Go:** 1.27 or newer. `Message.ID` is a `uuid.UUID` from the standard library's `uuid` package, added in Go 1.27.
 - **PostgreSQL:** 15–19 (the supported majors as of 2026-12-17).
 - **Drivers:** pgx v5 for the relay; pgx or `database/sql` with the pgx stdlib driver for `Enqueue`.
 - **Other:** no extensions, no superuser; one schema of tables.

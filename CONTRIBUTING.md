@@ -4,7 +4,7 @@ Thank you for helping. Issues and pull requests are welcome. For anything larger
 
 ## Development
 
-You need Go 1.26 or newer and PostgreSQL 15 or newer (`initdb` and `pg_ctl` on `PATH` for the throwaway cluster).
+You need Go 1.27 or newer and PostgreSQL 15 or newer (`initdb` and `pg_ctl` on `PATH` for the throwaway cluster).
 
 ```sh
 eval "$(scripts/testdb.sh start)"   # sets OUTBOXPG_TEST_DSN

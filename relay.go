@@ -2,11 +2,10 @@ package outboxpg
 
 import (
 	"context"
-	"encoding/hex"
+	crand "crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"math/rand/v2"
 	"os"
 	"strings"
@@ -14,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+	"uuid"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -35,7 +35,7 @@ type RelayConfig struct {
 	MaxWindowBytes int
 	// MaxInFlightKeys bounds how many keys publish at once. Default 64.
 	MaxInFlightKeys int
-	// PublishTimeout bounds one Publish (or PublishChain) call. Default 30s.
+	// PublishTimeout bounds one Publish call. Default 30s.
 	PublishTimeout time.Duration
 	// MaxAttempts is the number of counted attempts after which a message
 	// becomes dead. Default 20.
@@ -60,12 +60,10 @@ type RelayConfig struct {
 	// err.Error().
 	ErrorText func(error) string
 	// Holder identifies this relay in the lease. Default
-	// "hostname/pid/<96 random bits>". It must be unique per process.
+	// "hostname/pid/<crypto/rand.Text()>". It must be unique per process.
 	Holder string
 	// Observer receives events. Optional.
 	Observer Observer
-	// Logger receives leadership, breaker and dead-message logs. Optional.
-	Logger *slog.Logger
 }
 
 // defaultReadWindow is the default RelayConfig.ReadWindow.
@@ -124,9 +122,7 @@ func defaultHolder() string {
 	if len(host) > 200 {
 		host = host[:200]
 	}
-	var b [12]byte
-	randomBytes(b[:])
-	return fmt.Sprintf("%s/%d/%s", strings.ToValidUTF8(host, "?"), os.Getpid(), hex.EncodeToString(b[:]))
+	return fmt.Sprintf("%s/%d/%s", strings.ToValidUTF8(host, "?"), os.Getpid(), crand.Text())
 }
 
 // defaultBackoff doubles from 100ms up to 30s and keeps a random half, so
@@ -156,7 +152,6 @@ type Relay struct {
 	o      *Outbox
 	db     *pgxpool.Pool
 	pub    Publisher
-	chain  ChainPublisher
 	cfg    RelayConfig
 	wake   chan struct{}
 	runMu  atomic.Bool
@@ -173,9 +168,7 @@ func (o *Outbox) NewRelay(db *pgxpool.Pool, p Publisher, cfg RelayConfig) (*Rela
 	if err != nil {
 		return nil, err
 	}
-	r := &Relay{o: o, db: db, pub: p, cfg: cfg, wake: make(chan struct{}, 1)}
-	r.chain, _ = p.(ChainPublisher)
-	return r, nil
+	return &Relay{o: o, db: db, pub: p, cfg: cfg, wake: make(chan struct{}, 1)}, nil
 }
 
 // Wake asks a waiting relay to start a pass now, for example right after a
@@ -273,7 +266,6 @@ func (r *Relay) acquire(ctx context.Context) (int64, bool, error) {
 func (r *Relay) lead(ctx context.Context, term int64) {
 	r.setStatus(func(s *RelayStatus) { s.Leader, s.Term = true, term })
 	r.emit(ctx, Event{Kind: EventLeaderAcquired, Term: term})
-	r.log(ctx, slog.LevelInfo, "outboxpg: leader acquired", "term", term, "holder", r.cfg.Holder)
 
 	leaderCtx, lose := context.WithCancelCause(ctx)
 	defer lose(nil)
@@ -322,7 +314,6 @@ func (r *Relay) lead(ctx context.Context, term int64) {
 	wg.Wait()
 	r.setStatus(func(s *RelayStatus) { s.Leader, s.BreakerOpen = false, false })
 	r.emit(ctx, Event{Kind: EventLeaderLost, Term: term})
-	r.log(ctx, slog.LevelInfo, "outboxpg: leader stopped", "term", term, "lease_lost", lost)
 }
 
 // limitPublishes ends the publish context pubCtx, through cancelPub, when
@@ -473,7 +464,7 @@ func (r *Relay) read(ctx context.Context) ([]row, int64, error) {
 			&x.attempts, &x.enqueued, &x.due); err != nil {
 			return nil, 0, fmt.Errorf("outboxpg: read: %w", err)
 		}
-		if x.msg.ID, err = ParseID(id); err != nil {
+		if x.msg.ID, err = uuid.Parse(id); err != nil {
 			return nil, 0, fmt.Errorf("outboxpg: read: %w", err)
 		}
 		if headers != "{}" {
@@ -509,11 +500,7 @@ func (r *Relay) publishAll(leaderCtx, pubCtx context.Context, chains []chain, ou
 		}
 		wg.Go(func() {
 			defer func() { <-sem }()
-			if r.chain != nil && len(c.rows) > 1 {
-				r.publishChain(leaderCtx, pubCtx, c, out)
-			} else {
-				r.publishEach(leaderCtx, pubCtx, c, out)
-			}
+			r.publishEach(leaderCtx, pubCtx, c, out)
 		})
 	}
 	wg.Wait()
@@ -542,27 +529,6 @@ func (r *Relay) publishEach(leaderCtx, pubCtx context.Context, c chain, out *out
 		}
 		r.fail(leaderCtx, pubCtx, out, x, err)
 		return
-	}
-}
-
-// publishChain hands all rows of c to the ChainPublisher in one call. The
-// acknowledged prefix counts as delivered, the next row as failed, and the
-// rest as not attempted.
-func (r *Relay) publishChain(leaderCtx, pubCtx context.Context, c chain, out *outcome) {
-	ds := make([]Delivery, len(c.rows))
-	for i, x := range c.rows {
-		ds[i] = delivery(x)
-	}
-	start := time.Now()
-	ctx, cancel := context.WithTimeout(pubCtx, r.cfg.PublishTimeout)
-	acked, err := safeChain(ctx, r.chain, ds)
-	cancel()
-	acked = min(max(acked, 0), len(c.rows))
-	for _, x := range c.rows[:acked] {
-		r.ack(leaderCtx, out, x, time.Since(start))
-	}
-	if err != nil && acked < len(c.rows) {
-		r.fail(leaderCtx, pubCtx, out, c.rows[acked], err)
 	}
 }
 
@@ -614,17 +580,6 @@ func safePublish(ctx context.Context, p Publisher, d Delivery) (err error) {
 	return p.Publish(ctx, d)
 }
 
-// safeChain calls p.PublishChain and turns a panic into an error with
-// nothing acknowledged.
-func safeChain(ctx context.Context, p ChainPublisher, ds []Delivery) (n int, err error) {
-	defer func() {
-		if v := recover(); v != nil {
-			n, err = 0, fmt.Errorf("outboxpg: publisher panicked: %v", v)
-		}
-	}()
-	return p.PublishChain(ctx, ds)
-}
-
 // recordFailures writes the outcome of failed publishes, each statement
 // guarded by the lease term. When the breaker just opened, plain errors are
 // treated as part of the outage and not counted.
@@ -662,8 +617,6 @@ func (r *Relay) recordFailures(wctx, ctx context.Context, term int64, fs []failu
 			Kind: EventDead, MessageID: f.r.msg.ID, Key: f.r.msg.Key, Type: f.r.msg.Type,
 			Attempt: f.r.attempts + 1, Err: f.err,
 		})
-		r.log(ctx, slog.LevelWarn, "outboxpg: message is dead; its key is held until Requeue or Discard",
-			"message_id", f.r.msg.ID.String(), "key", f.r.msg.Key, "type", f.r.msg.Type, "error", r.errorText(f.err))
 	}
 }
 
@@ -714,13 +667,6 @@ func (r *Relay) emit(ctx context.Context, e Event) {
 	}
 	defer func() { _ = recover() }()
 	r.cfg.Observer.Observe(ctx, e)
-}
-
-// log writes to the configured Logger, if any.
-func (r *Relay) log(ctx context.Context, level slog.Level, msg string, args ...any) {
-	if r.cfg.Logger != nil {
-		r.cfg.Logger.Log(ctx, level, msg, args...)
-	}
 }
 
 // sleep waits d or until ctx is done. It reports whether ctx is still live.

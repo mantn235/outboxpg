@@ -91,9 +91,13 @@ func ExampleRelay_Run() {
 		panic(err)
 	}
 	var b broker
-	relay, err := ob.NewRelay(pool, newPublisher(b), outboxpg.RelayConfig{
-		Logger: slog.Default(),
+	logEvents := outboxpg.ObserverFunc(func(ctx context.Context, e outboxpg.Event) {
+		switch e.Kind {
+		case outboxpg.EventDead, outboxpg.EventBreakerOpened, outboxpg.EventLeaderAcquired, outboxpg.EventLeaderLost:
+			slog.InfoContext(ctx, "outboxpg", "event", e.Kind, "key", e.Key, "message_id", e.MessageID, "term", e.Term, "err", e.Err)
+		}
 	})
+	relay, err := ob.NewRelay(pool, newPublisher(b), outboxpg.RelayConfig{Observer: logEvents})
 	if err != nil {
 		panic(err)
 	}

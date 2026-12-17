@@ -4,14 +4,15 @@ import (
 	"fmt"
 	"strings"
 	"unicode/utf8"
+	"uuid"
 )
 
 // Message is one event to publish. Build it as a struct literal; Enqueue
 // validates it.
 type Message struct {
 	// ID identifies the message for consumer deduplication. Zero means
-	// Enqueue assigns NewID().
-	ID ID
+	// Enqueue assigns uuid.NewV7().
+	ID uuid.UUID
 	// Key scopes ordering, typically the aggregate id. Messages with the same
 	// non-empty key are published in commit order. Empty means unordered.
 	Key string

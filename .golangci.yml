@@ -78,9 +78,6 @@ linters:
       - common-false-positives
     rules:
       # Each gosec finding below was reviewed; the code is correct as is.
-      - path: id\.go
-        linters: [gosec]
-        text: "G115|G401|G505" # UUIDv7 timestamp conversion; UUIDv5 is defined over SHA-1 (RFC 9562), not used for security
       - path: outbox\.go
         linters: [gosec]
         text: "G115" # lockHash reinterprets the 32 hash bits as the int4 lock key on purpose

@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -59,7 +60,7 @@ const rollbackOneIn = 10
 // function without the per-key locks, which is the bug the control injects.
 func (m *orderModel) produce(ctx context.Context, rng *mrand.Rand, noLock bool, iso pgx.TxIsoLevel) error {
 	key := m.keys[rng.IntN(len(m.keys))]
-	id := NewID()
+	id := uuid.NewV7()
 	tx, err := testPool.BeginTx(ctx, pgx.TxOptions{IsoLevel: iso})
 	if err != nil {
 		return err
@@ -95,20 +96,20 @@ INSERT INTO __S__.truth (id, key, v) SELECT $2::uuid, $1, v FROM u`), key, id.St
 }
 
 // truth returns the key and version of every committed message, by ID.
-func (m *orderModel) truth(t *testing.T) map[ID][2]any {
+func (m *orderModel) truth(t *testing.T) map[uuid.UUID][2]any {
 	rows, err := testPool.Query(t.Context(), m.o.render("SELECT id::text, key, v FROM __S__.truth"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rows.Close()
-	out := map[ID][2]any{}
+	out := map[uuid.UUID][2]any{}
 	for rows.Next() {
 		var s, k string
 		var v int
 		if err := rows.Scan(&s, &k, &v); err != nil {
 			t.Fatal(err)
 		}
-		id, _ := ParseID(s)
+		id, _ := uuid.Parse(s)
 		out[id] = [2]any{k, v}
 	}
 	return out
@@ -118,9 +119,9 @@ func (m *orderModel) truth(t *testing.T) map[ID][2]any {
 // were never delivered, and the deliveries of messages that never committed.
 // A version at or below the highest seen for its key is a duplicate, which
 // at-least-once delivery allows.
-func check(truth map[ID][2]any, ds []Delivery) (violations []string, missing int, phantom int) {
+func check(truth map[uuid.UUID][2]any, ds []Delivery) (violations []string, missing int, phantom int) {
 	maxSeen := map[string]int{}
-	delivered := map[ID]bool{}
+	delivered := map[uuid.UUID]bool{}
 	for _, d := range ds {
 		tv, ok := truth[d.ID]
 		if !ok {
@@ -335,9 +336,9 @@ func TestOrderingIsolationLevels(t *testing.T) {
 // TestCheckerUnit checks the checker itself on hand-built histories, so a
 // passing ordering test cannot come from a checker that sees nothing.
 func TestCheckerUnit(t *testing.T) {
-	a, b, c := NewID(), NewID(), NewID()
-	truth := map[ID][2]any{a: {"k", 1}, b: {"k", 2}, c: {"k", 3}}
-	d := func(id ID) Delivery { return Delivery{Message: Message{ID: id, Key: "k"}} }
+	a, b, c := uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
+	truth := map[uuid.UUID][2]any{a: {"k", 1}, b: {"k", 2}, c: {"k", 3}}
+	d := func(id uuid.UUID) Delivery { return Delivery{ID: id, Key: "k"} }
 	if v, miss, ph := check(truth, []Delivery{d(a), d(b), d(a), d(c)}); len(v) != 0 || miss != 0 || ph != 0 {
 		t.Fatalf("duplicates must pass: %v %d %d", v, miss, ph)
 	}
@@ -347,7 +348,7 @@ func TestCheckerUnit(t *testing.T) {
 	if _, miss, _ := check(truth, []Delivery{d(a), d(b)}); miss != 1 {
 		t.Fatal("loss must be reported")
 	}
-	if _, _, ph := check(truth, []Delivery{d(NewID())}); ph != 1 {
+	if _, _, ph := check(truth, []Delivery{d(uuid.NewV7())}); ph != 1 {
 		t.Fatal("phantom must be reported")
 	}
 }

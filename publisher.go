@@ -40,17 +40,3 @@ type PublisherFunc func(ctx context.Context, d Delivery) error
 
 // Publish calls f.
 func (f PublisherFunc) Publish(ctx context.Context, d Delivery) error { return f(ctx, d) }
-
-// ChainPublisher is an optional extension of Publisher. The relay passes it
-// consecutive messages of one key, in order, in one call. It returns how many
-// of them, from the start, were durably accepted, and the error that stopped
-// the rest. Destinations that preserve the order of in-flight sends (Kafka
-// with idempotence enabled) use it to lift the per-key rate above one message
-// per round trip.
-//
-// The relay treats ds[:acked] as delivered, ds[acked] as failed with err (if
-// err is not nil), and the remainder as not attempted.
-type ChainPublisher interface {
-	Publisher
-	PublishChain(ctx context.Context, ds []Delivery) (acked int, err error)
-}

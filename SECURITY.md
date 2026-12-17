@@ -7,7 +7,7 @@ Before v1.0.0, only the latest minor release receives fixes.
 | Component | Supported |
 |---|---|
 | outboxpg | latest `v0.x` minor release |
-| Go | the two most recent major releases (currently 1.26 and 1.27) |
+| Go | 1.27 and newer (the module needs the standard library `uuid` package) |
 | PostgreSQL | 15, 16, 17, 18, 19 |
 
 ## Reporting a vulnerability

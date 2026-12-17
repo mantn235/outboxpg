@@ -3,6 +3,7 @@ package outboxpg
 import (
 	"context"
 	"time"
+	"uuid"
 )
 
 // EventKind names what happened.
@@ -50,7 +51,7 @@ func (k EventKind) String() string {
 // Event describes one observation. It never carries payloads or headers.
 type Event struct {
 	Kind      EventKind
-	MessageID ID
+	MessageID uuid.UUID
 	Key       string
 	Type      string
 	Attempt   int

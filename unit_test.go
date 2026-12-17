@@ -9,83 +9,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+	"uuid"
 )
-
-// TestDeterministicIDMatchesRFCVector compares with the value Python's
-// uuid.uuid5 returns for the DNS namespace and "www.example.com".
-func TestDeterministicIDMatchesRFCVector(t *testing.T) {
-	ns, err := ParseID("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := DeterministicID(ns, "www.example.com").String()
-	if want := "2ed6657d-e927-568b-95e1-2665a8aea6a2"; got != want {
-		t.Fatalf("DeterministicID = %s, want %s", got, want)
-	}
-}
-
-func TestNewIDIsV7AndUnique(t *testing.T) {
-	seen := make(map[ID]bool)
-	before := time.Now().UnixMilli()
-	for range 10_000 {
-		id := NewID()
-		if seen[id] {
-			t.Fatalf("duplicate id %s", id)
-		}
-		seen[id] = true
-		if v := id[6] >> 4; v != 7 {
-			t.Fatalf("version = %d, want 7", v)
-		}
-		if id[8]>>6 != 0b10 {
-			t.Fatalf("variant bits wrong in %s", id)
-		}
-	}
-	id := NewID()
-	ms := int64(id[0])<<40 | int64(id[1])<<32 | int64(id[2])<<24 | int64(id[3])<<16 | int64(id[4])<<8 | int64(id[5])
-	if ms < before || ms > time.Now().UnixMilli() {
-		t.Fatalf("timestamp %d outside [%d, now]", ms, before)
-	}
-}
-
-func TestParseID(t *testing.T) {
-	id := NewID()
-	for _, s := range []string{id.String(), strings.ToUpper(id.String())} {
-		got, err := ParseID(s)
-		if err != nil || got != id {
-			t.Fatalf("ParseID(%q) = %v, %v", s, got, err)
-		}
-	}
-	for _, bad := range []string{
-		"", "x", strings.Repeat("0", 36), "6ba7b810-9dad-11d1-80b4-00c04fd430cg",
-		"6ba7b8109dad-11d1-80b4-00c04fd430c8-", "{6ba7b810-9dad-11d1-80b4-00c04fd430c}",
-	} {
-		if _, err := ParseID(bad); !errors.Is(err, ErrInvalidID) {
-			t.Errorf("ParseID(%q) err = %v, want ErrInvalidID", bad, err)
-		}
-	}
-	var back ID
-	b, _ := id.MarshalText()
-	if err := back.UnmarshalText(b); err != nil || back != id {
-		t.Fatalf("text round trip: %v %v", back, err)
-	}
-	if !(ID{}).IsZero() || id.IsZero() {
-		t.Fatal("IsZero wrong")
-	}
-}
-
-func FuzzParseID(f *testing.F) {
-	f.Add("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
-	f.Add("")
-	f.Fuzz(func(t *testing.T, s string) {
-		id, err := ParseID(s)
-		if err != nil {
-			return
-		}
-		if !strings.EqualFold(id.String(), s) {
-			t.Fatalf("ParseID(%q).String() = %q", s, id.String())
-		}
-	})
-}
 
 func TestNewConfigValidation(t *testing.T) {
 	for _, s := range []string{"Bad", "1abc", "a-b", "a b", strings.Repeat("a", 64), `x"; drop`} {
@@ -168,7 +93,7 @@ func TestEnqueueArgsLockOrderAndNoMutation(t *testing.T) {
 		t.Fatalf("locks not ascending: %v", locks)
 	}
 	for _, m := range msgs {
-		if !m.ID.IsZero() {
+		if m.ID != (uuid.UUID{}) {
 			t.Fatal("enqueueArgs mutated the caller's messages")
 		}
 	}
@@ -308,7 +233,7 @@ func TestBreaker(t *testing.T) {
 	var events []EventKind
 	r := &Relay{cfg: RelayConfig{Observer: ObserverFunc(func(_ context.Context, e Event) { events = append(events, e.Kind) })}}
 	fail := func(key string, c errClass) failure {
-		return failure{r: row{msg: Message{Key: key, ID: NewID()}}, class: c}
+		return failure{r: row{msg: Message{Key: key, ID: uuid.NewV7()}}, class: c}
 	}
 	transient := func(keys ...string) []failure {
 		var fs []failure

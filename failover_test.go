@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"uuid"
 )
 
 // The failover tests run relays in child processes, so a leader can be
@@ -92,14 +93,14 @@ type failoverResult struct {
 // analyse checks broker order per key against seq order of enqueue, which
 // is commit order here (each key is enqueued by one sequential producer). It
 // reports an overlap when a key went back to a holder it had already left.
-func analyse(t *testing.T, o *Outbox, sent map[string][]ID) failoverResult {
+func analyse(t *testing.T, o *Outbox, sent map[string][]uuid.UUID) failoverResult {
 	rows, err := testPool.Query(t.Context(), o.render(
 		`SELECT message_id::text, key, holder, accepted_at FROM __S__.broker ORDER BY n`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rows.Close()
-	pos := map[ID]int{}
+	pos := map[uuid.UUID]int{}
 	for _, ids := range sent {
 		for i, id := range ids {
 			pos[id] = i + 1
@@ -107,7 +108,7 @@ func analyse(t *testing.T, o *Outbox, sent map[string][]ID) failoverResult {
 	}
 	var res failoverResult
 	maxSeen := map[string]int{}
-	seen := map[ID]bool{}
+	seen := map[uuid.UUID]bool{}
 	lastHolder := map[string]string{}
 	switched := map[string]bool{}
 	var prev time.Time
@@ -117,7 +118,7 @@ func analyse(t *testing.T, o *Outbox, sent map[string][]ID) failoverResult {
 		if err := rows.Scan(&s, &key, &holder, &at); err != nil {
 			t.Fatal(err)
 		}
-		id, _ := ParseID(s)
+		id, _ := uuid.Parse(s)
 		if !prev.IsZero() && at.Sub(prev) > res.gap {
 			res.gap = at.Sub(prev)
 		}
@@ -149,7 +150,7 @@ func analyse(t *testing.T, o *Outbox, sent map[string][]ID) failoverResult {
 // setupFailover creates the broker table that child publishers insert into,
 // and enqueues 40 messages for each of 20 keys. It returns the IDs sent per
 // key, in enqueue order.
-func setupFailover(t *testing.T) (*Outbox, map[string][]ID) {
+func setupFailover(t *testing.T) (*Outbox, map[string][]uuid.UUID) {
 	o := newOutbox(t, Config{})
 	if _, err := testPool.Exec(t.Context(), o.render(`CREATE TABLE __S__.broker (
   n bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -157,13 +158,13 @@ func setupFailover(t *testing.T) (*Outbox, map[string][]ID) {
   accepted_at timestamptz NOT NULL DEFAULT clock_timestamp())`)); err != nil {
 		t.Fatal(err)
 	}
-	sent := map[string][]ID{}
+	sent := map[string][]uuid.UUID{}
 	for batch := range 40 {
 		var ms []Message
 		for k := range 20 {
 			key := "k" + strconv.Itoa(k)
 			m := msg(key, strconv.Itoa(batch))
-			m.ID = NewID()
+			m.ID = uuid.NewV7()
 			sent[key] = append(sent[key], m.ID)
 			ms = append(ms, m)
 		}
