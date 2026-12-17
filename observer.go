@@ -50,15 +50,24 @@ func (k EventKind) String() string {
 
 // Event describes one observation. It never carries payloads or headers.
 type Event struct {
-	Kind      EventKind
+	Kind EventKind
+	// MessageID, Key, Type and Attempt describe the message of
+	// EventPublished, EventFailed and EventDead.
 	MessageID uuid.UUID
 	Key       string
 	Type      string
 	Attempt   int
-	Count     int
-	Term      int64
-	Duration  time.Duration
-	Err       error
+	// Count is the number of rows an EventPass read.
+	Count int
+	// Term is the lease term of EventPass, EventLeaderAcquired and
+	// EventLeaderLost.
+	Term int64
+	// Duration is how long the publish of an EventPublished, or the whole
+	// pass of an EventPass, took.
+	Duration time.Duration
+	// Err is the error of EventFailed, EventDead and EventError. It is the
+	// publisher's error as returned, not the redacted text of ErrorText.
+	Err error
 }
 
 // Observer receives relay events, for metrics or tracing. Observe is called

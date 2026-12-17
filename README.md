@@ -88,13 +88,45 @@ publisher := outboxpg.PublisherFunc(func(ctx context.Context, d outboxpg.Deliver
 })
 ```
 
+Return `Permanent` only for a fault of that one message. An error every message would get, such as failed authentication or an unknown endpoint, is an outage: return `Unavailable`, or every message becomes dead. A complete HTTP webhook publisher is in [example_test.go](example_test.go) (`ExamplePublisherFunc_webhook`).
+
 The contract, in short:
 1. Return nil only after the broker has **durably** accepted the message, for example Kafka `acks=all`.
 2. Route by `Delivery.Key`, for example as the Kafka record key, so the broker keeps per-key order.
-3. Pass `Delivery.ID` along so consumers can deduplicate.
+3. Pass `Delivery.ID` along so consumers can deduplicate. Trace context, such as a W3C `traceparent`, travels the same way: put it in `Message.Headers` when you enqueue, and copy the headers when you publish.
 4. Honour `ctx`.
 
 The relay never calls `Publish` concurrently for the same key.
+
+### Testing your integration
+
+Run the relay against a test database, with a publisher that records what it receives. Give each test package its own `Config.Schema`; `DROP SCHEMA <name> CASCADE` removes the outbox.
+
+```go
+var mu sync.Mutex
+var got []outboxpg.Delivery
+record := outboxpg.PublisherFunc(func(_ context.Context, d outboxpg.Delivery) error {
+    mu.Lock()
+    defer mu.Unlock()
+    got = append(got, d)
+    return nil
+})
+relay, err := ob.NewRelay(pool, record, outboxpg.RelayConfig{PollInterval: 10 * time.Millisecond})
+if err != nil {
+    t.Fatal(err)
+}
+ctx, cancel := context.WithCancel(context.Background())
+done := make(chan error, 1)
+go func() { done <- relay.Run(ctx) }()
+t.Cleanup(func() {
+    cancel()
+    if err := <-done; err != nil {
+        t.Error(err)
+    }
+})
+```
+
+Before `Migrate`, `Enqueue` and the operator calls return errors that wrap `ErrNotMigrated`.
 
 ### Choosing the key
 

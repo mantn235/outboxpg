@@ -1,12 +1,17 @@
 package outboxpg_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -72,6 +77,46 @@ func newPublisher(b broker) outboxpg.Publisher {
 		}
 		return err
 	})
+}
+
+// A webhook publisher maps HTTP outcomes to the failure classes. 422 is a
+// fault of this payload, so the message becomes dead. 401, 403 and 404 would
+// fail every message alike: they mean the destination is misconfigured, so
+// they pause delivery instead of dead-lettering the whole outbox. 429 waits as
+// long as the server asks. Other failures are retried with backoff.
+func ExamplePublisherFunc_webhook() {
+	url := os.Getenv("WEBHOOK_URL")
+	client := &http.Client{Timeout: 10 * time.Second}
+	publisher := outboxpg.PublisherFunc(func(ctx context.Context, d outboxpg.Delivery) error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(d.Payload))
+		if err != nil {
+			return outboxpg.Unavailable(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", d.ID.String())
+		req.Header.Set("X-Event-Type", d.Type)
+		req.Header.Set("X-Event-Key", d.Key)
+		resp, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		status := fmt.Errorf("webhook: %s", resp.Status)
+		switch {
+		case resp.StatusCode < 300:
+			return nil
+		case resp.StatusCode == http.StatusUnprocessableEntity:
+			return outboxpg.Permanent(status)
+		case resp.StatusCode == http.StatusTooManyRequests:
+			seconds, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
+			return outboxpg.RetryAfter(status, time.Duration(max(seconds, 1))*time.Second)
+		case resp.StatusCode == http.StatusUnauthorized, resp.StatusCode == http.StatusForbidden,
+			resp.StatusCode == http.StatusNotFound, resp.StatusCode == http.StatusServiceUnavailable:
+			return outboxpg.Unavailable(status)
+		}
+		return status
+	})
+	_ = publisher
 }
 
 // Every replica runs a relay; one leads at a time. Migrate runs here for

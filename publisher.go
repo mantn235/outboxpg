@@ -31,6 +31,12 @@ type Delivery struct {
 // Classify failures with Permanent, RetryAfter and Unavailable. Any other
 // error is retried with backoff and counts as an attempt. A panic counts as a
 // plain error.
+//
+// Permanent is for a fault of this one message, such as a payload the
+// destination rejects. An error that every message would get, such as failed
+// authentication or an unknown endpoint, is an outage of the destination:
+// return Unavailable for it, or every message becomes dead and every key is
+// held until an operator requeues them.
 type Publisher interface {
 	Publish(ctx context.Context, d Delivery) error
 }
