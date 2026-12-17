@@ -19,6 +19,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - The operator functions (`ListDead`, `Requeue`, `Discard`, `ForceResign`, `Stats`) check the schema version first, at the cost of one round trip, and return `ErrNotMigrated` or `ErrSchemaVersion`.
 - `Relay.Run` returns a permission error (`42501`) at start instead of retrying it forever.
 
+### Fixed
+
+- `GrantSQL` quotes role names whose names contain `__S__` or `__LOCKCLASS__` correctly. It used to render the schema into them, which broke the quoting.
+
 ## [0.1.1] - 2026-12-18
 
 ### Changed

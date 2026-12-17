@@ -29,9 +29,6 @@ func poolAs(t *testing.T, role string) *pgxpool.Pool {
 	return p
 }
 
-// TestLeastPrivilegeRoles runs everything under the roles GrantSQL prepares:
-// the producer role can enqueue and nothing else; the relay role runs the
-// whole relay, including its failure paths, and every operator call.
 // createRoles creates NOLOGIN roles that the test user may SET ROLE to, and
 // drops them when the test ends. It skips the test when the test user cannot
 // create roles.
@@ -57,6 +54,9 @@ func createRoles(t *testing.T, names ...string) {
 	}
 }
 
+// TestLeastPrivilegeRoles runs everything under the roles GrantSQL prepares:
+// the producer role can enqueue and nothing else; the relay role runs the
+// whole relay, including its failure paths, and every operator call.
 func TestLeastPrivilegeRoles(t *testing.T) {
 	pool := needDB(t)
 	o := newOutbox(t, Config{})
@@ -233,4 +233,29 @@ func TestNonSuperuserOwner(t *testing.T) {
 	}
 	runRelay(t, r)
 	waitFor(t, 15*time.Second, "both delivered", func() bool { return rec.n() == 2 })
+}
+
+// TestGrantSQLRoleNamesWithPlaceholders grants to roles whose names contain
+// the SQL template placeholders. GrantSQL must keep them quoted identifiers,
+// not render the schema or the lock class into them.
+func TestGrantSQLRoleNamesWithPlaceholders(t *testing.T) {
+	pool := needDB(t)
+	o := newOutbox(t, Config{})
+	suffix := o.schema[len("obtest_"):]
+	producer, relay := "obp__S__"+suffix, "obr__LOCKCLASS__"+suffix
+	createRoles(t, producer, relay)
+	if _, err := pool.Exec(t.Context(), o.GrantSQL(producer, relay)); err != nil {
+		t.Fatalf("GrantSQL: %v", err)
+	}
+	var canEnqueue, canDelete bool
+	err := pool.QueryRow(t.Context(), `SELECT
+		has_function_privilege($1, $3 || '.enqueue(int4, int4[], text[], text[], text[], text[], bytea[])', 'EXECUTE'),
+		has_table_privilege($2, $3 || '.messages', 'DELETE')`,
+		producer, relay, o.qschema).Scan(&canEnqueue, &canDelete)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !canEnqueue || !canDelete {
+		t.Fatalf("producer EXECUTE = %v, relay DELETE = %v; want both true", canEnqueue, canDelete)
+	}
 }
