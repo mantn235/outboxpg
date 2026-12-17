@@ -25,6 +25,16 @@ Without `OUTBOXPG_TEST_DSN` the integration tests skip; CI sets `OUTBOXPG_TEST_R
 - **Schema changes** are a new migration version, never an edit of a released one.
 - **Commits** follow [Conventional Commits](https://www.conventionalcommits.org/) (`fix(relay): …`, `feat: …`); keep pull requests to one concern.
 
+## Releases
+
+Maintainers release from `main`:
+
+1. Move the `Unreleased` entries in CHANGELOG.md under a new version heading with the date.
+2. Tag the commit with an annotated tag, `git tag -a vX.Y.Z -m vX.Y.Z`, and push the tag.
+3. Create a GitHub release from the tag with the CHANGELOG section as its notes.
+
+Versions follow [Semantic Versioning](https://semver.org/). Before v1.0.0, a minor version may break the API. A tag is never moved or deleted once pushed: the go command checks each module version against the hash recorded when it was first downloaded (in go.sum and the checksum database), so a moved tag fails verification for users (`go help module-auth`).
+
 ## Performance claims
 
 Numbers in documentation must come from a run of [bench/](bench/), with the environment stated. See [bench/README.md](bench/README.md).

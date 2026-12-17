@@ -1,0 +1,42 @@
+name: Bug report
+description: Something does not behave as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Security issues, such as a lost or reordered message under the documented assumptions, go through private reporting instead: see SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: outboxpg version or commit
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Go version, PostgreSQL version, and any pooler (for example PgBouncer and its pool mode)
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Ideally a Go test that runs against OUTBOXPG_TEST_DSN.
+      render: go
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or Observer events
+      description: Redact payloads, headers and credentials.
+      render: text
+    validations:
+      required: false

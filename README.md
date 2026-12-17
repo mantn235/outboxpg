@@ -1,5 +1,9 @@
 # outboxpg
 
+[![Go Reference](https://pkg.go.dev/badge/github.com/mantn235/outboxpg.svg)](https://pkg.go.dev/github.com/mantn235/outboxpg)
+[![ci](https://github.com/mantn235/outboxpg/actions/workflows/ci.yml/badge.svg)](https://github.com/mantn235/outboxpg/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/mantn235/outboxpg/badge)](https://scorecard.dev/viewer/?uri=github.com/mantn235/outboxpg)
+
 A transactional outbox for PostgreSQL and Go, with per-key commit-order delivery.
 
 ```text
