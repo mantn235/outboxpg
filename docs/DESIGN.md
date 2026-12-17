@@ -127,6 +127,60 @@ A transaction open for minutes, such as a report or an idle-in-transaction sessi
 
 `Migrate` runs in one transaction under an advisory lock, and is idempotent. A caller that waited on the lock can still check `IF NOT EXISTS` against a catalog snapshot from before the winner's commit, and fail with a duplicate-object error. `Migrate` retries that case in a new transaction; `TestMigrateIdempotentAndConcurrent` runs 8 concurrent callers. `SchemaSQL()` returns the same DDL for teams with their own migration tool. The relay checks the version at start: not migrated, or a version this build does not know, is fatal. Every other error is retried.
 
+### 9.1 Compatibility between builds and schema versions
+
+**Status: planned for schema v2. Nothing below is implemented yet.**
+
+**Today (v1).** A build knows one schema version, `schemaVersion`. The relay requires the database to hold exactly that version, and checks it once, when `Run` starts. `Enqueue` and the operator calls do not check it. With a second schema version this means:
+
+- a rolling deploy stops: a replica of the old build that restarts after the migration refuses to run;
+- a binary rollback after a migration is impossible;
+- a relay that was already running when the migration ran does not notice it;
+- a producer of the old build that calls a changed `enqueue()` gets `ErrNotMigrated`, which names the wrong cause.
+
+**Model.** Each schema version *V* records `min_reader(V)`: the lowest build schema version whose code, producer and relay, still runs correctly on a database at *V*. A build that knows version *N* decides as follows:
+
+| Database at *V* | Build *N* |
+|---|---|
+| *V* < *N* | Refuses: the database needs `Migrate`. |
+| *V* = *N* | Runs. |
+| *V* > *N* and `min_reader(V)` ≤ *N* | Runs: the newer schema is compatible with this build. |
+| *V* > *N* and `min_reader(V)` > *N* | Refuses with `ErrSchemaVersion`. |
+
+`min_reader` is stored next to the version in `schema_version`, written by the migration that creates that version. Version 1 has `min_reader = 1`.
+
+**Who checks, and when.**
+
+- The relay checks at start, as today, and again on every lease renewal, in the same statement, so it costs no extra round trip. When the check fails it stops publishing and `Run` returns the error. Running on a schema it does not understand is worse than stopping.
+- `Enqueue` keeps its single round trip and does not check in advance. When PostgreSQL reports the enqueue function missing (`42883`), it runs one more query to tell "not migrated" from "incompatible version", and returns `ErrNotMigrated` or `ErrSchemaVersion` accordingly.
+- Operator calls are not on a hot path: they check before every call.
+
+**Rules for a new migration.**
+
+- An additive change keeps `min_reader`: a new table, a new nullable column or one with a constant default, a new index, a function body that older code calls the same way and that keeps I1–I5.
+- Anything older code could misread raises `min_reader` to the new version: changing what a column means, dropping or renaming an object, changing the signature of `enqueue()` or how it orders and locks, changing what the relay must do for an invariant to hold.
+- When unsure, raise it. A wrong "compatible" lets an old build run on a schema it misreads, which can break order without an error; a wrong "incompatible" only costs an ordered deploy.
+- Each migration grants on the objects it creates, so roles granted with `GrantSQL` keep working.
+
+**Deploy order.**
+
+- `min_reader` unchanged: run `Migrate`, then roll out the new build. Old and new replicas can run side by side, and rolling the binary back stays possible.
+- `min_reader` raised: stop every relay of the schema, and every producer if `enqueue()` changed how it is called; run `Migrate`; start the new build. Delivery pauses for that time; nothing is lost, because messages wait in the table.
+
+**The first migration that introduces this model.** Builds up to v0.1.x read only `max(version)` and require it to equal 1, so they refuse any version 2, whatever its `min_reader`. Upgrading from v0.1.x therefore always needs the ordered deploy above, once. Relays of v0.1.x that are already running do not re-check; the version 2 migration must be safe for them to keep running until they restart, or the upgrade notes must say to stop them first.
+
+**Tests a migration must pass.**
+
+- A fresh install at *N* and an upgrade from version 1 through *N* produce the same catalog: tables, columns, constraints, functions with their settings, and grants.
+- When `min_reader(N)` ≤ *N* − 1: the integration tests of the previous release, checked out from its tag, pass against a database migrated by the current build.
+
+**Considered and rejected.**
+
+- Keep the exact match: safe, but every schema change then needs the ordered deploy, and no binary rollback is possible. It stays the behaviour for any migration that raises `min_reader`.
+- Accept any newer version: makes deploys easy, and lets an old build run on a schema it misreads, silently.
+
+Out of scope here, and needed before a migration alters a table that is in use: a `lock_timeout` with retries for each step, a hash of each applied migration to detect drift, and steps that cannot run in a transaction, such as `CREATE INDEX CONCURRENTLY`.
+
 ## 10. How the tests try to break it
 
 | Test | What it would catch |
