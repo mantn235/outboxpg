@@ -26,6 +26,9 @@ func (o *Outbox) ListDead(ctx context.Context, db DB, limit int) ([]DeadMessage,
 	if limit < 1 {
 		return nil, fmt.Errorf("%w: limit must be positive", ErrInvalidConfig)
 	}
+	if err := o.checkSchema(ctx, db); err != nil {
+		return nil, err
+	}
 	rows, err := db.Query(ctx, o.q.listDead, limit)
 	if err != nil {
 		return nil, dbError("list dead", err)
@@ -85,6 +88,9 @@ func (o *Outbox) ListDead(ctx context.Context, db DB, limit int) ([]DeadMessage,
 // ahead of its key's later messages. It returns ErrNotDead if no such dead
 // message exists. Pass an empty key for an unkeyed message.
 func (o *Outbox) Requeue(ctx context.Context, db DB, key string, id uuid.UUID) error {
+	if err := o.checkSchema(ctx, db); err != nil {
+		return err
+	}
 	var n int64
 	var err error
 	if key == "" {
@@ -107,6 +113,9 @@ func (o *Outbox) Requeue(ctx context.Context, db DB, key string, id uuid.UUID) e
 // outbox without being published. It returns ErrNotDead if no such dead
 // message exists. Pass an empty key for an unkeyed message.
 func (o *Outbox) Discard(ctx context.Context, db DB, key string, id uuid.UUID) error {
+	if err := o.checkSchema(ctx, db); err != nil {
+		return err
+	}
 	var n int64
 	var err error
 	if key == "" {
@@ -130,6 +139,9 @@ func (o *Outbox) Discard(ctx context.Context, db DB, key string, id uuid.UUID) e
 // over once the lease has run out, within LeaseTTL, so two leaders never
 // publish at the same time.
 func (o *Outbox) ForceResign(ctx context.Context, db DB) error {
+	if err := o.checkSchema(ctx, db); err != nil {
+		return err
+	}
 	if _, err := db.Exec(ctx, o.q.forceResign); err != nil {
 		return dbError("force resign", err)
 	}
@@ -165,6 +177,9 @@ type Stats struct {
 // from a metrics loop (every 15–60 s), not per request.
 func (o *Outbox) Stats(ctx context.Context, db DB) (Stats, error) {
 	var s Stats
+	if err := o.checkSchema(ctx, db); err != nil {
+		return s, err
+	}
 	var due, hold, xact float64
 	var leader *string
 	var term *int64

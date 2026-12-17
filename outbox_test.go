@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"testing"
@@ -75,6 +76,193 @@ func TestSchemaSQLMatchesMigrate(t *testing.T) {
 		t.Fatalf("Migrate after SchemaSQL: %v", err)
 	}
 	enqueue(t, o, msg("k", "p"))
+}
+
+// TestInstallPathsMatch checks that the three ways to install the schema
+// build the same catalog: Migrate, SchemaSQL, and MigrationSQL applied one
+// version at a time, as a migration tool would.
+func TestInstallPathsMatch(t *testing.T) {
+	pool := needDB(t)
+	migrated := newOutbox(t, Config{})
+
+	install := func(name string, apply func(o *Outbox, tx pgx.Tx) error) *Outbox {
+		o, err := New(Config{Schema: randomSchema()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+o.qschema+" CASCADE") })
+		if err := pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error { return apply(o, tx) }); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if err := o.checkSchema(t.Context(), pool); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return o
+	}
+	full := install("SchemaSQL", func(o *Outbox, tx pgx.Tx) error {
+		_, err := tx.Exec(t.Context(), o.SchemaSQL())
+		return err
+	})
+	stepwise := install("MigrationSQL", func(o *Outbox, tx pgx.Tx) error {
+		for v := 1; v <= schemaVersion; v++ {
+			sql, err := o.MigrationSQL(v)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(t.Context(), sql); err != nil {
+				return fmt.Errorf("version %d: %w", v, err)
+			}
+		}
+		return nil
+	})
+	want := catalog(t, migrated)
+	if len(want) < 20 {
+		t.Fatalf("the catalog query saw only %d objects: %q", len(want), want)
+	}
+	for name, o := range map[string]*Outbox{"SchemaSQL": full, "MigrationSQL": stepwise} {
+		if got := catalog(t, o); !slices.Equal(got, want) {
+			t.Errorf("%s differs from Migrate:\n got %q\nwant %q", name, got, want)
+		}
+	}
+	if _, err := migrated.MigrationSQL(schemaVersion + 1); !errors.Is(err, ErrSchemaVersion) {
+		t.Fatalf("MigrationSQL(unknown) = %v, want ErrSchemaVersion", err)
+	}
+}
+
+// TestSchemaCompatibility checks how a build that knows schemaVersion treats a
+// newer database: it runs while min_reader allows it, and refuses otherwise,
+// in Migrate, the relay's check and the operator functions alike.
+func TestSchemaCompatibility(t *testing.T) {
+	pool := needDB(t)
+	o := newOutbox(t, Config{})
+	exec := func(sql string) {
+		t.Helper()
+		if _, err := pool.Exec(t.Context(), o.render(sql)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("ALTER TABLE __S__.schema_version ADD COLUMN IF NOT EXISTS min_reader integer NOT NULL DEFAULT 1")
+	newer := schemaVersion + 1
+	exec(fmt.Sprintf("INSERT INTO __S__.schema_version (version, min_reader) VALUES (%d, %d)", newer, schemaVersion))
+	if err := o.Migrate(t.Context(), pool); err != nil {
+		t.Fatalf("Migrate on a newer compatible schema: %v", err)
+	}
+	if err := o.checkSchema(t.Context(), pool); err != nil {
+		t.Fatalf("checkSchema on a newer compatible schema: %v", err)
+	}
+	if _, err := o.Stats(t.Context(), pool); err != nil {
+		t.Fatalf("Stats on a newer compatible schema: %v", err)
+	}
+
+	exec(fmt.Sprintf("INSERT INTO __S__.schema_version (version, min_reader) VALUES (%d, %d)", newer+1, newer+1))
+	if err := o.Migrate(t.Context(), pool); !errors.Is(err, ErrSchemaVersion) {
+		t.Fatalf("Migrate on an incompatible schema: %v, want ErrSchemaVersion", err)
+	}
+	if err := o.checkSchema(t.Context(), pool); !errors.Is(err, ErrSchemaVersion) {
+		t.Fatalf("checkSchema on an incompatible schema: %v, want ErrSchemaVersion", err)
+	}
+	if _, err := o.Stats(t.Context(), pool); !errors.Is(err, ErrSchemaVersion) {
+		t.Fatalf("Stats on an incompatible schema: %v, want ErrSchemaVersion", err)
+	}
+	r, err := o.NewRelay(pool, newRecorder(t, nil), fastRelay(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Run(t.Context()); !errors.Is(err, ErrSchemaVersion) {
+		t.Fatalf("Run on an incompatible schema: %v, want ErrSchemaVersion", err)
+	}
+}
+
+// TestMigrateInCallerTransaction checks that Migrate inside the caller's
+// transaction leaves that transaction's lock_timeout as it was.
+func TestMigrateInCallerTransaction(t *testing.T) {
+	pool := needDB(t)
+	o, err := New(Config{Schema: randomSchema()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+o.qschema+" CASCADE") })
+	err = pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
+		if _, setErr := tx.Exec(t.Context(), "SET LOCAL lock_timeout = '7s'"); setErr != nil {
+			return setErr
+		}
+		if migErr := o.Migrate(t.Context(), tx); migErr != nil {
+			return migErr
+		}
+		var got string
+		if readErr := tx.QueryRow(t.Context(), "SELECT current_setting('lock_timeout')").Scan(&got); readErr != nil {
+			return readErr
+		}
+		if got != "7s" {
+			return fmt.Errorf("lock_timeout after Migrate = %q, want 7s", got)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.checkSchema(t.Context(), pool); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestMigrateLockTimeout runs a migration that alters messages while another
+// transaction reads the table. The migration must give up its lock wait after
+// migrateLockTimeout, so a producer queued behind it waits at most that long,
+// and must succeed once the reader is gone.
+func TestMigrateLockTimeout(t *testing.T) {
+	pool := needDB(t)
+	o := newOutbox(t, Config{})
+	ctx := t.Context()
+	next := migration{version: schemaVersion + 1, minReader: schemaVersion, sql: fmt.Sprintf(`
+ALTER TABLE __S__.messages ADD COLUMN lock_test integer;
+ALTER TABLE __S__.schema_version ADD COLUMN IF NOT EXISTS min_reader integer NOT NULL DEFAULT 1;
+INSERT INTO __S__.schema_version (version, min_reader) VALUES (%d, %d);
+`, schemaVersion+1, schemaVersion)}
+
+	reader, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reader.Rollback(context.WithoutCancel(ctx)) }()
+	if _, err = reader.Exec(ctx, o.render("SELECT count(*) FROM __S__.messages")); err != nil {
+		t.Fatal(err)
+	}
+
+	migrated := make(chan error, 1)
+	go func() { migrated <- o.migrateWith(ctx, pool, append(slices.Clone(migrations), next)) }()
+	time.Sleep(300 * time.Millisecond)
+
+	start := time.Now()
+	enqueue(t, o, msg("k", "queued behind the migration"))
+	waited := time.Since(start)
+	const bound = 4 * time.Second // migrateLockTimeout is 2s
+	if waited > bound {
+		t.Fatalf("Enqueue waited %v behind the migration, want under %v", waited, bound)
+	}
+	select {
+	case early := <-migrated:
+		t.Fatalf("Migrate finished while a reader held the table: %v", early)
+	default:
+	}
+
+	time.Sleep(time.Second)
+	if err = reader.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case done := <-migrated:
+		if done != nil {
+			t.Fatalf("Migrate after the reader left: %v", done)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Migrate did not finish after the reader left")
+	}
+	st, err := o.readSchemaState(ctx, pool)
+	if err != nil || st.version != schemaVersion+1 {
+		t.Fatalf("state after migration: %+v, %v", st, err)
+	}
+	t.Logf("Enqueue waited %v behind the migration", waited)
 }
 
 func TestEnqueueCommitRollbackAndOrder(t *testing.T) {

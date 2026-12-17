@@ -41,7 +41,8 @@ A service that writes to its database and then publishes an event can lose the e
 ob, err := outboxpg.New(outboxpg.Config{}) // schema "outboxpg"
 if err != nil { ... }
 
-// Once, at deploy time (or apply ob.SchemaSQL() with goose, atlas, golang-migrate).
+// Once per deploy, before the new build starts. With goose, atlas or golang-migrate,
+// apply ob.SchemaSQL() to install, and ob.MigrationSQL(v) for each later version.
 if err := ob.Migrate(ctx, pool); err != nil { ... }
 
 // At startup, in every replica: one leads, the others stand by.

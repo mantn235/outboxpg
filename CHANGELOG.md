@@ -4,6 +4,18 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- `Outbox.MigrationSQL(v)` returns the step from schema version v−1 to v, for upgrades with goose, atlas or golang-migrate.
+- A build runs on a newer schema version when that version's `min_reader` admits it (docs/DESIGN.md §9.1). `Migrate` then does nothing, instead of returning `ErrSchemaVersion`.
+
+### Changed
+
+- `Migrate` sets a 2 s `lock_timeout` and retries lock timeouts and deadlocks, so a migration that alters a table in use cannot stall producers for longer than that.
+- `Migrate` serialises on a lock of its own per schema, no longer on (`LockClass`, 0).
+- The operator functions (`ListDead`, `Requeue`, `Discard`, `ForceResign`, `Stats`) check the schema version first, at the cost of one round trip, and return `ErrNotMigrated` or `ErrSchemaVersion`.
+- `Relay.Run` returns a permission error (`42501`) at start instead of retrying it forever.
+
 ## [0.1.1] - 2026-12-18
 
 ### Changed

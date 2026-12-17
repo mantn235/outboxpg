@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -254,4 +255,79 @@ func (e *events) count(k EventKind) int {
 		}
 	}
 	return n
+}
+
+// sqlCatalog lists every object of one schema, with what defines it: tables
+// with their options, columns, constraints, indexes, sequences, functions
+// with their body and settings, privileges, and the rows of schema_version
+// without their timestamps. $1 is the schema name, which is replaced by "S"
+// so two schemas compare equal.
+const sqlCatalog = `
+WITH objs AS (
+  SELECT 'rel ' || c.relname || ' kind=' || c.relkind::text || ' persist=' || c.relpersistence::text ||
+         ' opts=' || coalesce(array_to_string(c.reloptions, ','), '') ||
+         ' acl=' || coalesce(array_to_string(c.relacl, ','), '') AS line
+    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname = $1
+  UNION ALL
+  SELECT 'col ' || c.relname || '.' || a.attname || ' ' || pg_catalog.format_type(a.atttypid, a.atttypmod) ||
+         ' notnull=' || a.attnotnull || ' default=' || coalesce(pg_catalog.pg_get_expr(d.adbin, d.adrelid), '')
+    FROM pg_catalog.pg_attribute a
+    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+   WHERE n.nspname = $1 AND a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r', 'p', 'u')
+  UNION ALL
+  SELECT 'con ' || c.relname || '.' || k.conname || ' ' || pg_catalog.pg_get_constraintdef(k.oid)
+    FROM pg_catalog.pg_constraint k
+    JOIN pg_catalog.pg_class c ON c.oid = k.conrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname = $1
+  UNION ALL
+  SELECT 'idx ' || pg_catalog.pg_get_indexdef(i.indexrelid)
+    FROM pg_catalog.pg_index i
+    JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname = $1
+  UNION ALL
+  SELECT 'seq ' || c.relname || ' type=' || s.seqtypid::regtype || ' cache=' || s.seqcache || ' cycle=' || s.seqcycle
+    FROM pg_catalog.pg_sequence s
+    JOIN pg_catalog.pg_class c ON c.oid = s.seqrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname = $1
+  UNION ALL
+  SELECT 'fn ' || p.proname || '(' || pg_catalog.pg_get_function_identity_arguments(p.oid) || ')' ||
+         ' definer=' || p.prosecdef || ' volatile=' || p.provolatile::text ||
+         ' config=' || coalesce(array_to_string(p.proconfig, ','), '') ||
+         ' acl=' || coalesce(array_to_string(p.proacl, ','), '') || ' body=' || p.prosrc
+    FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+   WHERE n.nspname = $1
+  UNION ALL
+  SELECT 'schema acl=' || coalesce(array_to_string(n.nspacl, ','), '')
+    FROM pg_catalog.pg_namespace n WHERE n.nspname = $1
+)
+SELECT replace(replace(line, '"' || $1 || '"', 'S'), $1, 'S') FROM objs ORDER BY 1`
+
+// catalog returns the definition of every object in o's schema, and the
+// versions recorded in it, as sorted lines.
+func catalog(t testing.TB, o *Outbox) []string {
+	t.Helper()
+	rows, err := testPool.Query(t.Context(), sqlCatalog, o.schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err = testPool.Query(t.Context(), o.render(
+		"SELECT 'version ' || (to_jsonb(s) - 'applied_at')::text FROM __S__.schema_version s ORDER BY s.version"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	versions, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(lines, versions...)
 }

@@ -125,11 +125,17 @@ A transaction open for minutes, such as a report or an idle-in-transaction sessi
 
 ## 9. Migration
 
-`Migrate` runs in one transaction under an advisory lock, and is idempotent. A caller that waited on the lock can still check `IF NOT EXISTS` against a catalog snapshot from before the winner's commit, and fail with a duplicate-object error. `Migrate` retries that case in a new transaction; `TestMigrateIdempotentAndConcurrent` runs 8 concurrent callers. `SchemaSQL()` returns the same DDL for teams with their own migration tool. The relay checks the version at start: not migrated, or a version this build does not know, is fatal. Every other error is retried.
+Schema versions are a list of migrations, each with its version, its `min_reader` (§9.1) and its SQL, which records its own row in `schema_version`. The text of a released migration never changes.
+
+`Migrate` applies every pending version in one transaction, so a failure leaves the previous version intact. It first takes an advisory lock on (`0x6f62706d`, hash of the schema name), so callers for one schema exclude each other whatever their `LockClass`, and never wait for a producer's key lock. It is idempotent. A caller that waited on the lock can still check `IF NOT EXISTS` against a catalog snapshot from before the winner's commit, and fail with a duplicate-object error; `Migrate` retries that case in a new transaction. `TestMigrateIdempotentAndConcurrent` runs 8 concurrent callers.
+
+A statement that alters a table in use waits for every transaction on that table, and while it waits, every new statement on the table queues behind it: one long producer transaction plus one migration would stall every producer. `Migrate` therefore sets `lock_timeout` to 2 s, and retries a lock timeout or deadlock in a new transaction, with a growing pause, up to 10 attempts. `TestMigrateLockTimeout` holds a reader on `messages` during an `ALTER TABLE` and checks that a producer queued behind the migration waits under 4 s.
+
+`SchemaSQL()` installs the latest version for teams with their own migration tool, and `MigrationSQL(v)` returns the step from `v−1` to `v`, for upgrades with such a tool. `TestInstallPathsMatch` checks that `Migrate`, `SchemaSQL` and `MigrationSQL` applied one version at a time build the same catalog: tables and their options, columns, constraints, indexes, sequences, functions with their body and settings, privileges, and the recorded versions.
 
 ### 9.1 Compatibility between builds and schema versions
 
-**Status: planned for schema v2. Nothing below is implemented yet.**
+**Status:** the decision table is implemented in `Migrate`, in the relay's check at start, and in the operator functions. The re-check on lease renewal, and recording `min_reader` in the schema, come with schema v2.
 
 **Today (v1).** A build knows one schema version, `schemaVersion`. The relay requires the database to hold exactly that version, and checks it once, when `Run` starts. `Enqueue` and the operator calls do not check it. With a second schema version this means:
 
@@ -152,8 +158,9 @@ A transaction open for minutes, such as a report or an idle-in-transaction sessi
 **Who checks, and when.**
 
 - The relay checks at start, as today, and again on every lease renewal, in the same statement, so it costs no extra round trip. When the check fails it stops publishing and `Run` returns the error. Running on a schema it does not understand is worse than stopping.
-- `Enqueue` keeps its single round trip and does not check in advance. When PostgreSQL reports the enqueue function missing (`42883`), it runs one more query to tell "not migrated" from "incompatible version", and returns `ErrNotMigrated` or `ErrSchemaVersion` accordingly.
-- Operator calls are not on a hot path: they check before every call.
+- `Enqueue` keeps its single round trip and does not check in advance. It cannot ask afterwards either: when PostgreSQL reports the enqueue function missing (`42883`), the caller's transaction is already aborted, and `Enqueue` has no other connection. It returns `ErrNotMigrated`, whose documentation names both causes. A migration must therefore keep `enqueue()` callable the way older builds call it for as long as its `min_reader` admits them.
+- Operator calls are not on a hot path: they check before every call, at the cost of one extra round trip.
+- The relay treats a permission error (`42501`) at start as fatal too: retrying cannot fix missing grants, and retrying forever would look like an outage.
 
 **Rules for a new migration.**
 
