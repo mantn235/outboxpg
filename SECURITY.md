@@ -1,0 +1,40 @@
+# Security policy
+
+## Supported versions
+
+Before v1.0.0, only the latest minor release receives fixes.
+
+| Component | Supported |
+|---|---|
+| outboxpg | latest `v0.x` minor release |
+| Go | the two most recent major releases (currently 1.26 and 1.27) |
+| PostgreSQL | 15, 16, 17, 18, 19 |
+
+## Reporting a vulnerability
+
+Please do **not** open a public issue. Use GitHub's private vulnerability reporting on this repository (**Security → Report a vulnerability**) and include:
+
+- the affected version or commit, Go version and PostgreSQL version;
+- a minimal reproduction, ideally a Go test;
+- the impact as you understand it.
+
+This is a volunteer-maintained project: reports are handled on a best-effort basis, with an aim to acknowledge within 7 days. Confirmed issues are fixed in a patch release, with a GitHub security advisory.
+
+## Scope
+
+In scope, for example:
+
+- a message delivered that the producing transaction rolled back;
+- a committed message lost without `Discard`;
+- per-key order broken while the documented assumptions hold;
+- SQL injection through configuration or message fields;
+- a fenced ex-leader changing rows;
+- unbounded memory from input that the limits should reject.
+
+Out of scope: the known limitations in the README, such as a leader frozen for longer than its lease, and duplicates, which at-least-once delivery allows.
+
+## Design notes relevant to security
+
+- **SQL.** All SQL is static. The schema name is checked against `^[a-z_][a-z0-9_]{0,62}$` and quoted. Every message field is a bind parameter.
+- **Logs and events.** Payloads and headers are never logged or put in events. Stored error text goes through `RelayConfig.ErrorText`, so credentials in broker errors can be redacted. It is also cut to 2 KiB.
+- **Privileges.** No superuser and no extensions are needed. `Migrate` needs `CREATE` on the database, or an existing schema it owns. At runtime the producer and the relay need only DML on the outbox schema; `GrantSQL` returns the exact GRANTs, and `TestLeastPrivilegeRoles` checks them.

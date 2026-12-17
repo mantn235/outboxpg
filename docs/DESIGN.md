@@ -1,0 +1,151 @@
+# outboxpg design
+
+This document explains how outboxpg delivers committed messages in per-key commit order, why each part is shaped the way it is, and how the tests try to break it. The problem and the product decisions are in [PROBLEM.md](../PROBLEM.md); this document assumes them.
+
+## 1. Model
+
+- A **message** is appended by `Enqueue` inside the caller's transaction, into one table, `messages`, numbered by one sequence (`seq`).
+- The **relay** is embedded in every replica of the service. A lease in the database elects one **leader**. The leader repeatedly runs a **pass**: read a window of rows, publish them, and delete what the broker acknowledged.
+- Messages with the same non-empty **key** are published one after the other, in `seq` order. Different keys publish concurrently.
+
+The whole design rests on one claim: **within a key, `seq` order is commit order, and the relay never publishes a row while an earlier row of its key is unpublished.**
+
+## 2. Invariants
+
+| | Invariant | Enforced by |
+|---|---|---|
+| I1 | Within one key, if a row is visible, every lower-`seq` row of that key is visible (committed) too. | The producer lock (§3). |
+| I2 | One pass reads from one snapshot. | The read is a single statement. |
+| I3 | The read never hides a row that could block its key. A keyed row that is not yet due is returned and blocks its key in this pass; keys that are held or delayed are excluded whole. | The read query and `plan` (§4.2). |
+| I4 | Rows of one key in one pass are published sequentially, and the chain stops at its first failure. | `publishEach` / `publishChain`. |
+| I5 | Only the current leader changes rows on the failure path. | Every retry, delay and dead write carries a lease guard on holder and term (§5). |
+
+From I1–I4: when the relay publishes row *r* of key *k*, every earlier row of *k* is visible (I1). It was either published and deleted, or it is in the same window ahead of *r* (I2, I3) and was published first (I4). Or it is held or delayed, and then *r* is not read at all (I3).
+
+## 3. Producer
+
+`Enqueue` validates every message in Go first: limits, UTF-8, no NUL. One invalid message writes nothing and leaves the caller's transaction usable. Then it makes **one round trip**, a call to the plpgsql function `enqueue(lock_class, lock_keys[], ids[], keys[], types[], headers[], payloads[])`, which:
+
+1. takes `pg_advisory_xact_lock(lock_class, fnv32a(key))` for each distinct key, **in ascending hash order**. Sorting by key name would deadlock, because two keys can hash in the opposite order of their names;
+2. inserts the rows in input order, each taking `nextval` **after** its locks.
+
+Why this gives I1: transactions that enqueue for the same key hold its lock until they commit or roll back. A second transaction for the key cannot take a `seq` until the first has finished, so a lower `seq` of a key always commits (or vanishes) before a higher one is even assigned. A hash collision only serialises two unrelated keys; it never breaks order.
+
+Why advisory locks rather than a row lock on a keys table: no extra table, no extra write per message, no bloat. The two-argument form, with its own class (`0x6f627067`), never collides with the application's single-`bigint` advisory locks.
+
+The sequence uses `CACHE 1`. Cached sequence values interleave across sessions, which is harmless for correctness but makes `seq` order further from commit order across keys, and makes the measurements harder to reason about.
+
+**Measured cost.** At 8 clients, three 10-second pgbench runs, same session:
+
+| Producer | Median |
+|---|---|
+| Bare table with an advisory lock | 10.2k tx/s |
+| The `enqueue()` function | 9.6k tx/s |
+| A single-statement SQL alternative | 8.0k tx/s |
+
+The function stays. See [bench/README.md](../bench/README.md).
+
+## 4. Relay
+
+### 4.1 Schema
+
+| Table | Role |
+|---|---|
+| `messages` | One row per pending or dead message. Only a primary key, so retry updates can be HOT. `fillfactor=90`; autovacuum thresholds are absolute (1,000 rows), not a fraction of a table that is usually near-empty. |
+| `holds` | One row per key blocked by a dead message: `(key, head_seq)`. It is written **in the same statement** that marks the row dead, so a dead keyed row never exists without its hold. |
+| `delays` | One row per key whose head waits for a retry: `(key, until)`. It is written in the same statement as the retry. Expired rows are removed by the delete that follows each pass. |
+| `leader` | UNLOGGED, one row: holder, term, expiry. A crash or failover empties it, which only forces an election. |
+| `schema_version` | Applied versions. The relay refuses to run on a version it does not know. |
+
+Delivered rows are **deleted**, never marked. Marking would leave the table growing and turn every read into a scan past history.
+
+### 4.2 One pass
+
+1. **Read.** One statement: rows with `dead_at IS NULL`, excluding held keys and keys delayed into the future, plus unkeyed rows that are not due. It returns them in `seq` order, `LIMIT ReadWindow`, cut where the running payload size passes `MaxWindowBytes` (a window function). The first row is always kept, so a single large payload still makes progress. Each row carries `due = available_at <= now()`. All timing uses the **database clock**, never the relay's.
+2. **Plan.** Rows become chains: a keyed chain holds that key's due rows, in order, up to the first row that is not due. Each due unkeyed row is its own chain.
+3. **Publish.** Up to `MaxInFlightKeys` chains run at once; within a chain, one message at a time, or the whole chain through `ChainPublisher`. Each publish has its own `PublishTimeout`. A panic in the publisher is recovered and counts as an error.
+4. **Delete** the acknowledged rows by `seq`, in one statement, even if shutdown began meanwhile.
+5. **Record failures** in one batch: retry with backoff, delay, or dead (§6).
+
+**Why rows are read from the head and not from a cursor.** A cursor (`seq > last_seen`) skips rows whose transaction committed after a higher `seq` was read: lost messages. A safe frontier can be computed from `pg_snapshot_xmin`, and it was measured. It does not stop being blocked while any writer is open. The head read is simpler, and its cost stays small (§8).
+
+**Why not `SKIP LOCKED`.** Order: with `SKIP LOCKED` any worker can take any row, so per-key order needs another mechanism anyway. One leader makes order trivial and leaves the throughput bound with the broker, where it is anyway.
+
+**Why delayed keys are excluded and not just blocked.** An earlier version blocked them in `plan` only. A key with more pending rows than `ReadWindow`, whose head was waiting for a retry, then filled every window, and all other keys starved until the retry. `TestRelayDelayedKeyDoesNotStarveOthers` reproduced that before the `delays` table fixed it.
+
+### 4.3 Wake-ups and idle cost
+
+After a pass that read nothing, the wait doubles from `PollInterval` up to `IdleInterval`. Idle databases, and serverless compute, are then not kept busy. A full window that made progress starts the next pass at once. `Wake()` cuts any wait short. There is no `LISTEN/NOTIFY`: it needs a dedicated session connection, which PgBouncer transaction mode breaks, and polling with wake-ups is enough.
+
+## 5. Leadership
+
+- **Acquire:** an upsert that succeeds only if the lease is free or expired (database clock), and increments the term.
+- **Renew** every `LeaseRenew`, which must be less than `LeaseTTL / 2`. Renewal uses `GREATEST`, so a late duplicate never moves the expiry back. It must match holder and term.
+- **Local expiry.** The leader treats its lease as lost after `LeaseTTL − LeaseRenew` without a successful renewal, measured from when the last successful renewal was *sent*. That is earlier than the database can expire it, so a healthy leader stops before a successor can start.
+- **Crash.** A leader that dies without releasing leaves the lease to expire; the standby takes over within `LeaseTTL` plus one `LeaseRenew`. Measured with `kill -9` (TTL 1 s): longest delivery gap 983–997 ms. Rows acknowledged in the pass that was running are not yet deleted, so they are published again: duplicates are bounded by one read window (112–124 of 800 in the test), not by the publishes in flight. Deleting per acknowledgement would bound them tighter at the cost of one statement per message.
+- **Losing the lease** cancels in-flight publishes at once. They are aborted, and no failure is recorded, because their outcome is unknown. The next leader publishes them again: at-least-once.
+- **Fencing.** Every failure-path write is guarded by `EXISTS (leader WHERE holder = me AND term = my_term AND expires_at > now())`. An ex-leader that wakes up late cannot retry, delay or dead-letter anything. The dead write also requires the row to still exist, so it cannot hold a key whose head the new leader already delivered. Deletes of acknowledged rows are unguarded: deleting a published row is always correct.
+- **Release** on shutdown sets the expiry to `LEAST(expiry, now())`, after all publishes have returned, so a standby takes over within one `LeaseRenew`.
+- **`ForceResign` bumps the term** instead of expiring the lease. The leader's next renewal and all its guarded writes fail at once, and a successor still waits for the lease to run out. Expiring the lease immediately would let a successor publish while the old leader has not noticed yet. `TestForceResignFencesTheLeader` covers it; the chaos test revokes the lease while it runs.
+
+**Known gap.** Fencing reaches the database, not the broker. A leader frozen for longer than `LeaseTTL` (a VM pause, `SIGSTOP`) can complete a publish after its successor started. No library-side mechanism closes this without broker support for fencing tokens. `TestFailoverSIGSTOPBeyondLease` reproduces the overlap every run (about 300 duplicates), and saw no reordering in three runs; that is luck of timing, not a guarantee. Keep `LeaseTTL` well above the worst pause.
+
+## 6. Failures
+
+| Publisher returns | Attempt counted | Effect |
+|---|---|---|
+| `nil` | — | Deleted. |
+| plain error | yes | Retried after `Backoff(attempt)`; the key is delayed until then. After `MaxAttempts`, dead. |
+| `Permanent(err)` | yes | Dead now; the key is held. |
+| `RetryAfter(err, d)` | no | Delayed by `d`; the key waits. |
+| `Unavailable(err)` | no | Stops starting new publishes in this pass and opens the breaker. |
+| (publish aborted by shutdown or lease loss) | no | Nothing is written. |
+
+**Circuit breaker.** A broker outage must not burn attempts and dead-letter the backlog. The breaker opens on any `Unavailable`. It also opens when **three or more distinct keys** fail with plain errors in a pass that acknowledged nothing. One bad message fails one key; an outage fails all of them. Plain errors in the pass that opened it are not counted. While open, each pass publishes **one probe message** after a delay that doubles from 1 s to 30 s. The first acknowledgement closes it.
+
+**Dead messages and holds.** A dead keyed message holds its key: none of the key's later messages is published. Skipping it would break order for every consumer, and the product decision is not to offer a skip mode. `Requeue` resets the message and releases the hold atomically, so it is published again ahead of its followers. `Discard` deletes it and releases the hold. Both act only if that exact message is the key's dead head. Unkeyed dead messages hold nothing.
+
+**Stored error text** passes through `ErrorText`, a redaction hook. It is stripped of NUL, made valid UTF-8, and cut to 2 KiB on a rune boundary.
+
+## 7. Bounds
+
+| Resource | Bound |
+|---|---|
+| Producer memory | O(messages in the call). Limits per call: 1 MiB payload, 64 headers or 16 KiB, 10,000 messages, 1,000 keys, 64 MiB. Hard caps are also enforced by `CHECK` constraints. |
+| Relay memory | One window: at most `ReadWindow` rows and about `MaxWindowBytes` of payload, plus one row. Nothing accumulates across passes. |
+| Goroutines | Up to `MaxInFlightKeys` publishers, plus the renewal loop and a shutdown watcher. `TestRelayWakeAndNoGoroutineLeak` checks they all exit. |
+| Connections | One for the pass and one for renewal at a time, from the pool you pass. Give the relay its own small pool if your request pool is tight. |
+| Statements per message | About 2/N in a pass of N rows: one read and one delete. |
+
+## 8. Degradation under long transactions
+
+A transaction open for minutes, such as a report or an idle-in-transaction session, keeps deleted rows from being vacuumed. The head read then steps over them. Measured on 2026-12-17 with [bench/experiments/head_scan.sh](../bench/experiments/head_scan.sh): 200k unremovable dead tuples cost about 8–10 ms per read (1,632 buffers), against 0.1 ms after the snapshot is released and VACUUM runs. Cost grows linearly; delivery slows but does not stop. `Stats.OldestTransaction` and `Stats.DeadTuples` expose the cause.
+
+## 9. Migration
+
+`Migrate` runs in one transaction under an advisory lock, and is idempotent. A caller that waited on the lock can still check `IF NOT EXISTS` against a catalog snapshot from before the winner's commit, and fail with a duplicate-object error. `Migrate` retries that case in a new transaction; `TestMigrateIdempotentAndConcurrent` runs 8 concurrent callers. `SchemaSQL()` returns the same DDL for teams with their own migration tool. The relay checks the version at start: not migrated, or a version this build does not know, is fatal. Every other error is retried.
+
+## 10. How the tests try to break it
+
+| Test | What it would catch |
+|---|---|
+| `TestOrderingUnderChaos` | Reordering or loss. Two relays, a publisher that fails (10 %), throttles (3 %) and has 300 ms outages, while the lease is revoked every 1.5 s. A model of per-key versions in the same transactions checks the first-delivery order, completeness, and that no rolled-back message is delivered. |
+| `TestOrderingCheckerCatchesMissingLock` | A checker that cannot fail. The same workload with the producer lock removed must report violations, and does (thousands per run). |
+| `TestOrderingIsolationLevels` | Order under READ COMMITTED, REPEATABLE READ and SERIALIZABLE. |
+| `TestStaleTermWritesAreRejected` | Writes from a fenced ex-leader. |
+| `TestFailoverKill9`, `TestFailoverSIGSTOP…` | Loss, reordering and the takeover gap when a leader process (a real child process) is killed or frozen. |
+| `TestLeastPrivilegeRoles` | Missing or excessive privileges in `GrantSQL`. |
+| `TestRelayDeadHoldsKeyOthersFlow`, `…MaxAttemptsThenDiscard` | Holds, `Requeue` order, `Discard`. |
+| `TestRelayUnavailable…`, `TestRelayPlainErrorsOnManyKeysAreAnOutage` | Outages burning attempts or dead-lettering. |
+| `TestRelayShutdownGrace…` | Lost acknowledgements on shutdown; attempts counted for aborted publishes. |
+| `TestRelayDelayedKeyDoesNotStarveOthers` | Head-of-line blocking across keys. |
+| `TestEnqueueSerializesSameKey`, `…NoDeadlockAcrossKeyOrders` | I1, and lock-order deadlocks. |
+| Unit and fuzz tests | IDs (RFC 9562 vector), validation, `plan`, breaker states, text truncation. |
+
+The recorder publisher also asserts, in every relay test, that a key is never published concurrently. All tests run with `-race`.
+
+Writing these tests found these bugs, each fixed before this document was written:
+- the lease guard was spliced into the SQL after the schema was rendered, so every failure-path write failed;
+- `ForceResign` let a successor overlap the old leader;
+- concurrent `Migrate` failed on a stale catalog snapshot;
+- delayed keys starved other keys.

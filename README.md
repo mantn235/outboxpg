@@ -1,0 +1,144 @@
+# outboxpg
+
+A transactional outbox for PostgreSQL and Go, with per-key commit-order delivery.
+
+```text
+go get github.com/mantn235/outboxpg
+```
+
+> **Status: pre-release (v0.x, unreleased).** The API may still change. The test suite, including a model-based ordering test with a negative control, passes locally with `-race` on PostgreSQL 15.20, 18.7 and 19.0. The CI matrix (15–19) is defined but has not run yet. No production use is known. Read [Limitations](#limitations) before adopting it.
+
+## What it solves
+
+A service that writes to its database and then publishes an event can lose the event (crash between the two) or publish an event for a write that rolled back. outboxpg appends the event **in the same transaction** as the write, and a relay embedded in the service forwards committed events to your broker.
+
+| Guarantee | Meaning |
+|---|---|
+| Atomic append | A message exists if and only if your transaction commits. |
+| At-least-once | Every committed message is published at least once, unless an operator discards it. Consumers deduplicate by `Message.ID`. |
+| Per-key commit order | For one `Key`, the *first* publication of each message follows commit order. Retries of an earlier message can still arrive after newer ones. Different keys, and empty keys, have no relative order. |
+| No silent loss | A message leaves the outbox only after the publisher acknowledges it, or through `Discard`. |
+| Isolation of failures | A message that fails permanently blocks **only its key**. Other keys keep flowing. A broker outage pauses delivery instead of burning retry attempts. |
+
+## Does it fit?
+
+**Use it** when you run Go services on PostgreSQL 15 or newer, need events that never disagree with your data, and need order per aggregate (order, account, user), at up to a few thousand messages per second per database.
+
+**Use something else** when:
+
+- you need more than about 10k msg/s from one database, or events from many services' tables without code changes. Use CDC: Debezium or a logical-replication reader.
+- you need global order across keys. One partition, one consumer; no outbox gives you more than that cheaply.
+- you need a job queue with priorities, schedules or workflows. Use River, or a similar job queue.
+- the destination is the same PostgreSQL database. Write the rows directly; you need no outbox.
+
+## Quick start
+
+```go
+ob, err := outboxpg.New(outboxpg.Config{}) // schema "outboxpg"
+if err != nil { ... }
+
+// Once, at deploy time (or apply ob.SchemaSQL() with goose, atlas, golang-migrate).
+if err := ob.Migrate(ctx, pool); err != nil { ... }
+
+// In your request path: same transaction as your own write.
+err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+    if _, err := tx.Exec(ctx, `UPDATE orders SET status = 'paid' WHERE id = $1`, id); err != nil {
+        return err
+    }
+    return ob.Enqueue(ctx, tx, outboxpg.Message{
+        Key:     id,             // the aggregate id
+        Type:    "order.paid",
+        Payload: payload,        // opaque bytes, typically JSON or protobuf
+    })
+})
+
+// In every replica: one leads, the others stand by.
+relay, err := ob.NewRelay(pool, publisher, outboxpg.RelayConfig{Logger: slog.Default()})
+go relay.Run(ctx) // returns nil when ctx is cancelled
+```
+
+`database/sql` users call `ob.EnqueueSQL(ctx, sqlTx, msgs...)` with the [pgx stdlib driver](https://pkg.go.dev/github.com/jackc/pgx/v5/stdlib). The relay needs a `*pgxpool.Pool`. Runnable versions are in [example_test.go](example_test.go).
+
+### Writing a Publisher
+
+```go
+publisher := outboxpg.PublisherFunc(func(ctx context.Context, d outboxpg.Delivery) error {
+    err := kafka.Produce(ctx, d.Key, d.Payload, header("message-id", d.ID.String()))
+    switch {
+    case isRecordInvalid(err):
+        return outboxpg.Permanent(err)                 // dead now; its key waits for an operator
+    case isThrottled(err):
+        return outboxpg.RetryAfter(err, 2*time.Second) // wait, count no attempt
+    case isBrokerDown(err):
+        return outboxpg.Unavailable(err)               // pause delivery, count no attempt
+    }
+    return err // nil = durably accepted; anything else is retried with backoff
+})
+```
+
+The contract, in short:
+1. Return nil only after the broker has **durably** accepted the message, for example Kafka `acks=all`.
+2. Route by `Delivery.Key`, for example as the Kafka record key, so the broker keeps per-key order.
+3. Pass `Delivery.ID` along so consumers can deduplicate.
+4. Honour `ctx`.
+
+The relay never calls `Publish` concurrently for the same key. Destinations that keep the order of pipelined sends can implement `ChainPublisher` to publish several messages of one key per round trip.
+
+### Choosing the key
+
+Use the aggregate id. `Enqueue` takes a transaction-scoped advisory lock per distinct key, so two transactions that enqueue for the same key commit one after the other. That costs nothing when they already lock the aggregate's row. A coarser key (a tenant) serialises more of your writes. An empty key means "no order".
+
+## Operations
+
+| Need | Call |
+|---|---|
+| Monitoring | `ob.Stats(ctx, pool)`: pending, dead, held keys, oldest due message age (delivery lag), leader, term, `n_dead_tup`, oldest open transaction. Poll every 15–60 s. |
+| Alert on | `HeldKeys > 0` (a key is blocked by a dead message); `OldestDue` above your SLO; `OldestTransaction` of minutes (it slows the relay's reads). |
+| Inspect dead messages | `ob.ListDead(ctx, pool, limit)`, including how many messages wait behind each. |
+| Deliver again, in order | `ob.Requeue(ctx, pool, key, id)` |
+| Drop for good | `ob.Discard(ctx, pool, key, id)`: the only way a message leaves without being published. |
+| Unstick a leader | `ob.ForceResign(ctx, pool)`: the leader stops within `LeaseRenew`; a new one starts within `LeaseTTL`. |
+| Least-privilege roles | `ob.GrantSQL("app_producer", "app_relay")` returns the GRANTs: the producer may only append; the relay role runs the relay and the operator calls. Neither needs to own the schema. |
+| Metrics and tracing | `RelayConfig.Observer` receives an `Event` per publish, failure, dead message, pass, leadership change and breaker change. Events never carry payloads or headers. |
+
+Defaults: poll 250 ms, backing off to 5 s when idle (call `relay.Wake()` after a commit for lower latency); read window 1,000 rows or 32 MiB; 64 keys in flight; 20 attempts with jittered exponential backoff (100 ms up to 30 s); lease 10 s, renewed every 3 s; 10 s shutdown grace.
+
+## Performance
+
+Measured on 2026-12-17 on a laptop (Apple M4, 10 cores; PostgreSQL 18.7, `fsync=on`, `synchronous_commit=on`) with **varying background load**, so read these as ranges, not as a benchmark of record. Method, scripts and raw numbers are in [bench/README.md](bench/README.md).
+
+| What | Result |
+|---|---|
+| `Enqueue`, 1 message per transaction, 256 B | 1 client: about 3–4k tx/s (about 250 µs, of which about 120 µs is the commit flush). 32 clients: about 9–12k tx/s. Same as the identical SQL through pgbench: the Go side adds little. |
+| Relay, no-op publisher (its own ceiling) | 33k–141k msg/s from a 100k–200k backlog |
+| Relay, 5 ms broker ack, 64 keys in flight | 7.7k–10.3k msg/s; theoretical bound 64 / 5 ms = 12.8k |
+| Relay allocations | about 21 allocations, about 2.1 KB per message |
+| Head read with 200k dead tuples held by a long transaction | about 8–10 ms per read, against 0.1 ms after vacuum. Delivery slows down; it does not stop. |
+
+Throughput per key is bounded by 1 / broker ack latency, because each message waits for the previous one of its key. That is the price of per-key order; `ChainPublisher` lifts it where the broker allows it.
+
+## Limitations
+
+- **A paused leader can overlap with its successor.** The relay stops publishing before its lease can expire, by its own clock. A process frozen for longer than the lease (a VM pause, `SIGSTOP`) can still finish an in-flight publish after a successor started. This can reorder a key or duplicate a message. Its database writes are fenced by the lease term, but its broker sends are not. The failover tests freeze a leader past its lease: the two leaders overlapped every time, with about 300 duplicates and, in three runs, no reordering. Keep `LeaseTTL` well above your worst pause.
+- **Order is per key, first publication only.** Consumers must deduplicate, and must tolerate an old duplicate arriving after a newer message.
+- **One leader per database schema.** Throughput is that of one relay, by design; this keeps order simple. Use separate schemas to split independent streams.
+- **REPEATABLE READ and SERIALIZABLE:** a transaction that waited on another's key lock may fail with a serialization error when it then touches the rows that transaction changed. That is normal for those levels; retry as you already do.
+- **Duplicates on failover are bounded by one read window, not by the publishes in flight.** Acknowledged rows are deleted at the end of each pass, in one statement, so a leader that crashes mid-pass leaves them to be published again. Measured: 112–124 duplicates when a leader with 800 pending messages was killed with `kill -9`. A smaller `ReadWindow` lowers the bound and costs throughput.
+- **Not yet verified:** PgBouncer transaction mode, PostgreSQL 16 and 17 (in the CI matrix, not run yet), and a soak test with real brokers.
+
+## Compatibility
+
+- **Go:** 1.26 or newer, the two supported releases.
+- **PostgreSQL:** 15–19 (the supported majors as of 2026-12-17).
+- **Drivers:** pgx v5 for the relay; pgx or `database/sql` with the pgx stdlib driver for `Enqueue`.
+- **Other:** no extensions, no superuser; one schema of tables.
+
+## Design
+
+[PROBLEM.md](PROBLEM.md) states the problem and the product decisions. [docs/DESIGN.md](docs/DESIGN.md) explains the mechanism, its invariants, and how the tests try to break them.
+
+Not related to `hatchet-dev/pgoutbox` or other projects with similar names.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).
