@@ -24,8 +24,11 @@ type RelayConfig struct {
 	// PollInterval is the wait between passes while there is work. Default 250ms.
 	PollInterval time.Duration
 	// IdleInterval caps the wait when the outbox is empty; the wait doubles
-	// from PollInterval up to it, so idle databases (and serverless compute)
-	// are not polled hot. Wake resets it. Default 5s.
+	// from PollInterval up to it. It is the worst-case delivery latency after
+	// an idle period when the leader runs in another process, where Wake does
+	// not reach. An idle pass is one indexed read. A database that suspends
+	// after some time without queries suspends only if IdleInterval is longer
+	// than that time. Default 1s.
 	IdleInterval time.Duration
 	// ReadWindow is the most rows one pass reads. Default 1,000.
 	ReadWindow int
@@ -82,7 +85,7 @@ func (c RelayConfig) withDefaults() (RelayConfig, error) {
 		}
 	}
 	dur(&c.PollInterval, 250*time.Millisecond)
-	dur(&c.IdleInterval, 5*time.Second)
+	dur(&c.IdleInterval, time.Second)
 	dur(&c.PublishTimeout, 30*time.Second)
 	dur(&c.LeaseTTL, 10*time.Second)
 	dur(&c.LeaseRenew, 3*time.Second)
@@ -173,7 +176,8 @@ func (o *Outbox) NewRelay(db *pgxpool.Pool, p Publisher, cfg RelayConfig) (*Rela
 
 // Wake asks a waiting relay to start a pass now, for example right after a
 // transaction that enqueued messages has committed in this process. It never
-// blocks.
+// blocks. Wake reaches only this relay: when another replica leads, that
+// leader starts its next pass on its own schedule, within IdleInterval.
 func (r *Relay) Wake() {
 	select {
 	case r.wake <- struct{}{}:

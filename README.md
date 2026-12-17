@@ -10,7 +10,7 @@ A transactional outbox for PostgreSQL and Go, with per-key commit-order delivery
 go get github.com/mantn235/outboxpg
 ```
 
-> **Status: pre-release (v0.x, unreleased).** The API may still change. The test suite, including a model-based ordering test with a negative control, passes locally with `-race` on PostgreSQL 15.20, 18.7 and 19.0. The CI matrix (15–19) is defined but has not run yet. No production use is known. Read [Limitations](#limitations) before adopting it.
+> **Status: pre-release (v0.x, unreleased).** The API may still change. The test suite, including a model-based ordering test with a negative control, passes locally with `-race` on PostgreSQL 15.20, 16.16, 17.12, 18.7 and 19.0 (2026-12-17). The CI matrix has not run yet. No production use is known. Read [Limitations](#limitations) before adopting it.
 
 ## What it solves
 
@@ -44,6 +44,15 @@ if err != nil { ... }
 // Once, at deploy time (or apply ob.SchemaSQL() with goose, atlas, golang-migrate).
 if err := ob.Migrate(ctx, pool); err != nil { ... }
 
+// At startup, in every replica: one leads, the others stand by.
+relay, err := ob.NewRelay(pool, publisher, outboxpg.RelayConfig{})
+if err != nil { ... }
+go func() {
+    // Run returns nil when ctx is cancelled, and an error only when the
+    // schema is not migrated or has an unknown version.
+    if err := relay.Run(ctx); err != nil { ... }
+}()
+
 // In your request path: same transaction as your own write.
 err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
     if _, err := tx.Exec(ctx, `UPDATE orders SET status = 'paid' WHERE id = $1`, id); err != nil {
@@ -55,10 +64,9 @@ err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
         Payload: payload,        // opaque bytes, typically JSON or protobuf
     })
 })
-
-// In every replica: one leads, the others stand by.
-relay, err := ob.NewRelay(pool, publisher, outboxpg.RelayConfig{})
-go relay.Run(ctx) // returns nil when ctx is cancelled
+if err == nil {
+    relay.Wake() // optional: deliver now instead of at the next poll
+}
 ```
 
 `database/sql` users call `ob.EnqueueSQL(ctx, sqlTx, msgs...)` with the [pgx stdlib driver](https://pkg.go.dev/github.com/jackc/pgx/v5/stdlib). The relay needs a `*pgxpool.Pool`. Runnable versions are in [example_test.go](example_test.go).
@@ -105,7 +113,7 @@ Use the aggregate id. `Enqueue` takes a transaction-scoped advisory lock per dis
 | Least-privilege roles | `ob.GrantSQL("app_producer", "app_relay")` returns the GRANTs: the producer may only append; the relay role runs the relay and the operator calls. Neither needs to own the schema. |
 | Metrics, tracing and logs | `RelayConfig.Observer` receives an `Event` per publish, failure, dead message, pass, leadership change and breaker change. Events never carry payloads or headers. It is the only hook: log from it ([example](example_test.go)). |
 
-Defaults: poll 250 ms, backing off to 5 s when idle (call `relay.Wake()` after a commit for lower latency); read window 1,000 rows or 32 MiB; 64 keys in flight; 20 attempts with jittered exponential backoff (100 ms up to 30 s); lease 10 s, renewed every 3 s; 10 s shutdown grace.
+Defaults: poll 250 ms, backing off to 1 s when idle; read window 1,000 rows or 32 MiB; 64 keys in flight; 20 attempts with jittered exponential backoff (100 ms up to 30 s); lease 10 s, renewed every 3 s; 10 s shutdown grace.
 
 ## Performance
 
@@ -128,7 +136,8 @@ Throughput per key is bounded by 1 / broker ack latency, because each message wa
 - **One leader per database schema.** Throughput is that of one relay, by design; this keeps order simple. Use separate schemas to split independent streams.
 - **REPEATABLE READ and SERIALIZABLE:** a transaction that waited on another's key lock may fail with a serialization error when it then touches the rows that transaction changed. That is normal for those levels; retry as you already do.
 - **Duplicates on failover are bounded by one read window, not by the publishes in flight.** Acknowledged rows are deleted at the end of each pass, in one statement, so a leader that crashes mid-pass leaves them to be published again. Measured: 112–124 duplicates when a leader with 800 pending messages was killed with `kill -9`. A smaller `ReadWindow` lowers the bound and costs throughput.
-- **Not yet verified:** PgBouncer transaction mode, PostgreSQL 16 and 17 (in the CI matrix, not run yet), and a soak test with real brokers.
+- **`Wake` is local.** It starts a pass only in the relay of the same process. With several replicas, an event committed on a standby replica after an idle period waits for the leader's next poll: measured 4.5–4.8 s with a 5 s `IdleInterval`, and 0.5–0.8 s with the 1 s default.
+- **Not yet verified:** PgBouncer transaction mode, and a soak test with real brokers.
 
 ## Compatibility
 
