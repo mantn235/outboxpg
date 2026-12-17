@@ -96,7 +96,7 @@ func (o *Outbox) Enqueue(ctx context.Context, tx pgx.Tx, msgs ...Message) error 
 		return err
 	}
 	if _, err := tx.Exec(ctx, o.q.enqueue, args...); err != nil {
-		return fmt.Errorf("outboxpg: enqueue: %w", err)
+		return dbError("enqueue", err)
 	}
 	return nil
 }
@@ -113,7 +113,7 @@ func (o *Outbox) EnqueueSQL(ctx context.Context, tx *sql.Tx, msgs ...Message) er
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, o.q.enqueue, args...); err != nil {
-		return fmt.Errorf("outboxpg: enqueue: %w", err)
+		return dbError("enqueue", err)
 	}
 	return nil
 }

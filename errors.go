@@ -2,7 +2,10 @@ package outboxpg
 
 import (
 	"errors"
+	"fmt"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 var (
@@ -13,6 +16,8 @@ var (
 	// ErrNilTx reports a nil transaction passed to Enqueue.
 	ErrNilTx = errors.New("outboxpg: transaction is nil")
 	// ErrNotMigrated reports a schema that Migrate has not created yet.
+	// Relay.Run returns it, and Enqueue and the operator functions wrap it
+	// when PostgreSQL reports the schema or its tables missing.
 	ErrNotMigrated = errors.New("outboxpg: schema is not migrated")
 	// ErrSchemaVersion reports a schema version this build does not know.
 	ErrSchemaVersion = errors.New("outboxpg: unsupported schema version")
@@ -82,4 +87,20 @@ func classify(err error) (errClass, time.Duration) {
 		return ce.class, ce.after
 	}
 	return classTransient, 0
+}
+
+// missingCodes are the SQLSTATEs invalid_schema_name, undefined_table and
+// undefined_function: what PostgreSQL reports when the outbox schema, one of
+// its tables, or its enqueue function does not exist. The statements are
+// static and tested, so these codes do not come from a mistyped query.
+var missingCodes = map[string]bool{"3F000": true, "42P01": true, "42883": true}
+
+// dbError wraps err, the failure of operation op. An error that says the
+// schema or a table is missing also wraps ErrNotMigrated, so callers can test
+// for it with errors.Is.
+func dbError(op string, err error) error {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && missingCodes[pgErr.Code] {
+		return fmt.Errorf("%w (%s: %w)", ErrNotMigrated, op, err)
+	}
+	return fmt.Errorf("outboxpg: %s: %w", op, err)
 }

@@ -28,7 +28,7 @@ func (o *Outbox) ListDead(ctx context.Context, db DB, limit int) ([]DeadMessage,
 	}
 	rows, err := db.Query(ctx, o.q.listDead, limit)
 	if err != nil {
-		return nil, fmt.Errorf("outboxpg: list dead: %w", err)
+		return nil, dbError("list dead", err)
 	}
 	var out []DeadMessage
 	var keys []string
@@ -38,11 +38,11 @@ func (o *Outbox) ListDead(ctx context.Context, db DB, limit int) ([]DeadMessage,
 		var id string
 		if err = rows.Scan(&seq, &id, &d.Key, &d.Type, &d.Attempts, &d.LastError, &d.EnqueuedAt, &d.DeadAt); err != nil {
 			rows.Close()
-			return nil, fmt.Errorf("outboxpg: list dead: %w", err)
+			return nil, dbError("list dead", err)
 		}
 		if d.ID, err = uuid.Parse(id); err != nil {
 			rows.Close()
-			return nil, fmt.Errorf("outboxpg: list dead: %w", err)
+			return nil, dbError("list dead", err)
 		}
 		if d.Key != "" {
 			keys = append(keys, d.Key)
@@ -51,7 +51,7 @@ func (o *Outbox) ListDead(ctx context.Context, db DB, limit int) ([]DeadMessage,
 	}
 	rows.Close()
 	if err = rows.Err(); err != nil {
-		return nil, fmt.Errorf("outboxpg: list dead: %w", err)
+		return nil, dbError("list dead", err)
 	}
 	if len(keys) == 0 {
 		return out, nil
@@ -59,20 +59,20 @@ func (o *Outbox) ListDead(ctx context.Context, db DB, limit int) ([]DeadMessage,
 	counts := make(map[string]int, len(keys))
 	frows, err := db.Query(ctx, o.q.followers, keys)
 	if err != nil {
-		return nil, fmt.Errorf("outboxpg: count followers: %w", err)
+		return nil, dbError("count followers", err)
 	}
 	for frows.Next() {
 		var k string
 		var n int
 		if err := frows.Scan(&k, &n); err != nil {
 			frows.Close()
-			return nil, fmt.Errorf("outboxpg: count followers: %w", err)
+			return nil, dbError("count followers", err)
 		}
 		counts[k] = n
 	}
 	frows.Close()
 	if err := frows.Err(); err != nil {
-		return nil, fmt.Errorf("outboxpg: count followers: %w", err)
+		return nil, dbError("count followers", err)
 	}
 	for i := range out {
 		out[i].Followers = counts[out[i].Key]
@@ -94,7 +94,7 @@ func (o *Outbox) Requeue(ctx context.Context, db DB, key string, id uuid.UUID) e
 		err = db.QueryRow(ctx, o.q.requeueKeyed, key, id.String()).Scan(&n)
 	}
 	if err != nil {
-		return fmt.Errorf("outboxpg: requeue: %w", err)
+		return dbError("requeue", err)
 	}
 	if n == 0 {
 		return ErrNotDead
@@ -116,7 +116,7 @@ func (o *Outbox) Discard(ctx context.Context, db DB, key string, id uuid.UUID) e
 		err = db.QueryRow(ctx, o.q.discardKeyed, key, id.String()).Scan(&n)
 	}
 	if err != nil {
-		return fmt.Errorf("outboxpg: discard: %w", err)
+		return dbError("discard", err)
 	}
 	if n == 0 {
 		return ErrNotDead
@@ -131,7 +131,7 @@ func (o *Outbox) Discard(ctx context.Context, db DB, key string, id uuid.UUID) e
 // publish at the same time.
 func (o *Outbox) ForceResign(ctx context.Context, db DB) error {
 	if _, err := db.Exec(ctx, o.q.forceResign); err != nil {
-		return fmt.Errorf("outboxpg: force resign: %w", err)
+		return dbError("force resign", err)
 	}
 	return nil
 }
@@ -170,7 +170,7 @@ func (o *Outbox) Stats(ctx context.Context, db DB) (Stats, error) {
 	var term *int64
 	if err := db.QueryRow(ctx, o.q.stats).Scan(&s.Pending, &s.Dead, &s.HeldKeys, &due, &hold,
 		&leader, &term, &s.DeadTuples, &xact); err != nil {
-		return s, fmt.Errorf("outboxpg: stats: %w", err)
+		return s, dbError("stats", err)
 	}
 	s.OldestDue = seconds(due)
 	s.OldestHold = seconds(hold)

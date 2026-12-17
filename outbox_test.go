@@ -292,3 +292,49 @@ func TestQuotedSchemaAndLockClass(t *testing.T) {
 		t.Fatalf("rows = %d", n)
 	}
 }
+
+// TestNotMigratedIsReported checks that the producer and operator functions
+// wrap ErrNotMigrated when the schema is missing, and when the schema exists
+// without its tables.
+func TestNotMigratedIsReported(t *testing.T) {
+	pool := needDB(t)
+	missing, err := New(Config{Schema: randomSchema()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty, err := New(Config{Schema: randomSchema()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(t.Context(), "CREATE SCHEMA "+empty.qschema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "DROP SCHEMA "+empty.qschema) })
+	db := stdlib.OpenDBFromPool(pool)
+	defer db.Close()
+
+	for name, o := range map[string]*Outbox{"schema missing": missing, "tables missing": empty} {
+		calls := map[string]func() error{
+			"Enqueue": func() error {
+				return pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error { return o.Enqueue(t.Context(), tx, msg("k", "1")) })
+			},
+			"EnqueueSQL": func() error {
+				tx, err := db.BeginTx(t.Context(), nil)
+				if err != nil {
+					return err
+				}
+				defer func() { _ = tx.Rollback() }()
+				return o.EnqueueSQL(t.Context(), tx, msg("k", "1"))
+			},
+			"Stats":    func() error { _, err := o.Stats(t.Context(), pool); return err },
+			"ListDead": func() error { _, err := o.ListDead(t.Context(), pool, 1); return err },
+			"Requeue":  func() error { return o.Requeue(t.Context(), pool, "k", uuid.NewV7()) },
+			"Discard":  func() error { return o.Discard(t.Context(), pool, "", uuid.NewV7()) },
+		}
+		for call, f := range calls {
+			if err := f(); !errors.Is(err, ErrNotMigrated) {
+				t.Errorf("%s, %s: err = %v, want ErrNotMigrated", name, call, err)
+			}
+		}
+	}
+}
