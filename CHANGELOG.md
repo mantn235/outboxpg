@@ -14,3 +14,4 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `Message.ID` is a standard library `uuid.UUID`; `Enqueue` assigns `uuid.NewV7()` when it is zero.
 - `Observer` events for metrics, tracing and logging.
 - `GrantSQL` for least-privilege producer and relay roles.
+- The `enqueue()` function runs with `search_path = pg_catalog, pg_temp`, so a caller's `search_path` cannot change what it resolves.
