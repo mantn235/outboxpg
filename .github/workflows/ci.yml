@@ -89,3 +89,18 @@ jobs:
           go test -run '^$' -fuzz '^FuzzTruncateText$' -fuzztime 20s .
       - name: benchmarks compile and run once
         run: go test -run '^$' -bench . -benchtime 1x .
+
+  # tests is the one check a branch ruleset requires for the test matrix.
+  # The matrix job names carry PostgreSQL image digests, which change on
+  # every image update; this job's name does not.
+  tests:
+    if: always()
+    needs: [test]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: every matrix job passed
+        env:
+          RESULT: ${{ needs.test.result }}
+        run: |
+          echo "test matrix: $RESULT"
+          test "$RESULT" = success
