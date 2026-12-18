@@ -6,6 +6,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 
+- [examples/kafka](examples/kafka): a Kafka publisher with franz-go, in its own module, checked with `publishertest` against an in-process Kafka, and a soak test that runs producer, two relays and a verifying consumer against PostgreSQL 18 and Kafka 4.4 for hours while Kafka, the leader and PostgreSQL are killed. CI runs the example's tests.
 - `Stats.SlotXminAge`: the age, in transactions, of the oldest xmin a replication slot holds. A slot of a standby with `hot_standby_feedback` keeps it after the standby is gone, holding back vacuum with no session to see.
 - The relay's goroutines carry the pprof labels `outboxpg=relay` and `outboxpg_schema=<schema>`, so CPU and goroutine profiles separate the relay from the application.
 - `Outbox.CheckPrivileges` checks the privilege rules that `Migrate` does not enforce: the owner of `enqueue()` is not a superuser, no other role holds `INSERT` on `messages` (table-level or on some columns), no role but a superuser is a member of the owner, and `PUBLIC` may not execute `enqueue()`. It returns an error wrapping the new `ErrUnsafePrivileges` that lists every finding.
