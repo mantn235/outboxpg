@@ -173,13 +173,14 @@ Throughput per key is bounded by 1 / broker ack latency, because each message wa
 - **Duplicates on failover are bounded by one read window, not by the publishes in flight.** Acknowledged rows are deleted at the end of each pass, in one statement, so a leader that crashes mid-pass leaves them to be published again. Measured: 112–124 duplicates when a leader with 800 pending messages was killed with `kill -9`. A smaller `ReadWindow` lowers the bound and costs throughput.
 - **`Wake` is local.** It starts a pass only in the relay of the same process. With several replicas, an event committed on a standby replica after an idle period waits for the leader's next poll: measured 4.5–4.8 s with a 5 s `IdleInterval`, and 0.5–0.8 s with the 1 s default.
 - **`LockClass` is fixed when the schema reaches version 2.** `Migrate` records the class of the `Outbox` that runs it, and producers' own `Config.LockClass` is ignored from then on; run that `Migrate` with the class your producers used. Changing the class later is not supported. On a schema still at version 1 (v0.1.x), every producer must use the same `LockClass`, or a key can be published out of order.
-- **Not yet verified:** PgBouncer transaction mode, and a soak test with real brokers.
+- **Not yet verified:** a soak test with real brokers.
 
 ## Compatibility
 
 - **Go:** 1.27 or newer. `Message.ID` is a `uuid.UUID` from the standard library's `uuid` package, added in Go 1.27.
 - **PostgreSQL:** 15–19 (the supported majors as of 2026-12-17).
 - **Drivers:** pgx v5 for the relay; pgx or `database/sql` with the pgx stdlib driver for `Enqueue`.
+- **Poolers:** PgBouncer in transaction mode works: CI runs the integration tests through PgBouncer 1.26.2 (`pool_mode = transaction`, image defaults otherwise). The library takes only transaction-level locks and settings, and the relay needs no session. Set pgx to `default_query_exec_mode=cache_describe` (or `exec`) behind such a pooler. With pgx's default `cache_statement`, a statement that fails to parse, as on a schema that is not migrated yet, breaks its connection the next time it runs (`FATAL: prepared statement name is already in use`, 08P01) instead of returning `ErrNotMigrated`. That was observed on 2026-12-18 with pgx v5.13.0 and PgBouncer 1.26.2, and not without the pooler. Session mode needs nothing.
 - **Other:** no extensions, no superuser; one schema of tables.
 
 ## Upgrading

@@ -8,6 +8,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 - `Event.Duration` is set for `EventFailed`: how long the failed publish took, including the wait for `PublishTimeout`. Before, it was zero, so a publisher that timed out looked the same as one that failed at once.
 
+### Changed
+
+- CI runs the integration tests through PgBouncer 1.26.2 in transaction mode. README, Compatibility, says how to configure pgx behind such a pooler.
+
 ### Fixed
 
 - The relay's read sorted the whole backlog when `holds` and `delays` had never been analyzed, which autovacuum may never do because they change only on failures: 98–117 ms instead of 1.1–1.3 ms per read with 200k messages waiting. `Migrate` now analyzes the outbox tables when one of them has no statistics, as after a fresh install or a restore, and `SchemaSQL` ends with the same `ANALYZE`.

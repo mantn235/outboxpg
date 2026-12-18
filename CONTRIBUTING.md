@@ -15,7 +15,7 @@ golangci-lint run ./...             # v2; configuration in .golangci.yml
 govulncheck ./...
 ```
 
-Without `OUTBOXPG_TEST_DSN` the integration tests skip; CI sets `OUTBOXPG_TEST_REQUIRE_DB=1` so they cannot skip there. The ordering tests run for 3 s by default; set `OUTBOXPG_ORDER_SECONDS=30` for a longer soak.
+Without `OUTBOXPG_TEST_DSN` the integration tests skip; CI sets `OUTBOXPG_TEST_REQUIRE_DB=1` so they cannot skip there. To run them through a pooler in transaction mode, as the `test-pgbouncer` job does, also set `OUTBOXPG_TEST_POOLER=transaction`: the tests that switch roles with `SET ROLE` then skip, because the pooler would hand that session to other clients. The ordering tests run for 3 s by default; set `OUTBOXPG_ORDER_SECONDS=30` for a longer soak.
 
 ## What a change needs
 

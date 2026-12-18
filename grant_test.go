@@ -3,6 +3,7 @@ package outboxpg
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
@@ -32,9 +33,16 @@ func poolAs(t *testing.T, role string) *pgxpool.Pool {
 // createRoles creates NOLOGIN roles that the test user may SET ROLE to, and
 // drops them when the test ends. It skips the test when the test user cannot
 // create roles.
+//
+// Through a pooler in transaction mode the tests skip: poolAs sets the role
+// for the session, and the pooler hands that server session to other
+// clients. A service that logs in as the role has no such problem.
 func createRoles(t *testing.T, names ...string) {
 	t.Helper()
 	pool := needDB(t)
+	if os.Getenv("OUTBOXPG_TEST_POOLER") == "transaction" {
+		t.Skip("SET ROLE leaks across clients of a pooler in transaction mode")
+	}
 	for _, r := range names {
 		if _, err := pool.Exec(t.Context(), "CREATE ROLE "+pgx.Identifier{r}.Sanitize()+" NOLOGIN"); err != nil {
 			var pgErr *pgconn.PgError
