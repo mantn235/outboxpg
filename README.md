@@ -143,7 +143,7 @@ Use the aggregate id. `Enqueue` takes a transaction-scoped advisory lock per dis
 | Deliver again, in order | `ob.Requeue(ctx, pool, key, id)` |
 | Drop for good | `ob.Discard(ctx, pool, key, id)`: the only way a message leaves without being published. |
 | Unstick a leader | `ob.ForceResign(ctx, pool)`: the leader stops within `LeaseRenew`; a new one starts within `LeaseTTL`. |
-| Least-privilege roles | `ob.GrantSQL("app_producer", "app_relay")` returns the GRANTs: the producer may only call `enqueue()`; the relay role runs the relay and the operator calls. Neither needs to own the schema. Run it as the owner, which must not be a superuser, after each `Migrate` that changes the version. |
+| Least-privilege roles | `ob.GrantSQL("app_producer", "app_relay")` returns the GRANTs: the producer may only call `enqueue()`; the relay role runs the relay and the operator calls. Neither needs to own the schema. Run it as the owner, which must not be a superuser, after each `Migrate` that changes the version. Grant nobody else `INSERT` on `messages`, not even on some columns: that skips the per-key lock. [SECURITY.md](SECURITY.md) has a query that checks it. |
 | Metrics, tracing and logs | `RelayConfig.Observer` receives an `Event` per publish, failure, dead message, pass, leadership change and breaker change. Events never carry payloads or headers. It is the only hook: log from it ([example](example_test.go)). |
 
 Defaults: poll 250 ms, backing off to 1 s when idle; read window 1,000 rows or 32 MiB; 64 keys in flight; 20 attempts with jittered exponential backoff (100 ms up to 30 s); lease 10 s, renewed every 3 s; 10 s shutdown grace.
@@ -186,7 +186,7 @@ Each build knows a schema version, and runs on a database at that version, or at
 
 **From v0.1.x (schema 1) to v0.2 (schema 2).** Schema 2 admits v0.1.x code, so no ordered deploy is needed:
 
-1. Run `Migrate` of v0.2 with the same `Config.LockClass` your producers use (the default, unless you changed it). It records that class in `enqueue()`, makes `enqueue()` a `SECURITY DEFINER` function, and revokes `INSERT` on `messages` from every role but the owner. Check that the owner is not a superuser.
+1. Run `Migrate` of v0.2 with the same `Config.LockClass` your producers use (the default, unless you changed it). It records that class in `enqueue()`, makes `enqueue()` a `SECURITY DEFINER` function, and revokes table-level `INSERT` on `messages` from every role but the owner. Check that the owner is not a superuser, and that no role keeps a column-level `INSERT` grant ([SECURITY.md](SECURITY.md) has the query); `Migrate` checks neither.
 2. Run `GrantSQL` of v0.2. The producer no longer needs `INSERT` or the sequence.
 3. Roll out v0.2. A v0.1.x replica keeps working until it is replaced, but refuses to start again on schema 2, so replace rather than restart it.
 

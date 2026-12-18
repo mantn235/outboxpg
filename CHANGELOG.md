@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Changed
+
+- Documented that `Migrate` does not check that the schema owner is not a superuser, and does not revoke column-level `INSERT` grants on `messages` or grants made after it ran, with a query that lists every role that can insert directly.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added
