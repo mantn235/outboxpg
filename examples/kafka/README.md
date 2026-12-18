@@ -69,3 +69,33 @@ Where the 461 duplicates came from: 256 around the four PostgreSQL kills (64 eac
 An earlier run the same day stopped after 61 minutes because `soak.sh` did not survive a failed `docker restart` (fixed since). Drained by hand, it had 1,007,010 messages, 0 lost, 0 out of order, 278 duplicates.
 
 Limits of this setup: one Kafka broker, so `acks=all` means the leader only; `docker kill` ends the processes but keeps the page cache, so it is a crash of PostgreSQL or Kafka, not a power loss; one laptop for everything, so the soak measures behaviour under faults, not capacity.
+
+## Fencing with transactions
+
+The relay cannot stop a leader that was paused past its lease from finishing a publish ([DESIGN §5](../../docs/DESIGN.md#5-leadership)). Kafka can reject an old producer: when a second producer claims the same transactional id, the broker refuses the first one's epoch. `cmd/fence` tries it against a real broker. A is the old leader, frozen while it publishes m1; B is its successor, which publishes m1 again and then m2.
+
+```sh
+go run ./cmd/fence order
+go run ./cmd/fence throughput -n 10000
+```
+
+Result on 2026-12-19, Kafka 4.4.0, one broker, franz-go v1.22.4, five runs with the same outcome:
+
+| Scenario | A `read_committed` consumer sees | What A got |
+|---|---|---|
+| Idempotent producers, as this example publishes | m0 m1 m2 **m1** | accepted |
+| Both leaders share a transactional id | m0 m1 m2 | `INVALID_PRODUCER_EPOCH` |
+| The same, but A was paused between winning the lease and claiming the id, and claims it after B | m1 m2 **m1** | accepted; B, the rightful leader, is fenced |
+
+The third row is why a transactional id alone is not enough: Kafka orders claims by arrival, not by lease term. Closing it takes a check, after the claim and before the first publish, that the lease is still held. If A claims after B, A's check fails and A publishes nothing; B is fenced once and has to claim again. The relay has no hook for such a check today.
+
+The cost, 10,000 messages of 256 bytes, three interleaved runs, on a Docker VM with 1 CPU shared with other containers:
+
+| In flight | Idempotent, msg/s | Transactional, msg/s |
+|---|---|---|
+| 64 | 5,310 / 6,521 / 7,039 | 1,174 / 1,546 / 4,948 |
+| 256 | 3,882 / 15,955 / 26,912 | 980 / 1,736 / 1,906 |
+
+The runs vary a lot, but the transactional one was slower in each of the six pairs. One transactional id allows one transaction at a time, so concurrent publishes have to share transactions (33 messages each with 64 in flight, about 140 with 256), and each waits for the commit. Every consumer must also read with `read_committed`, or it sees the aborted records too.
+
+So this example stays with idempotent writes. A stale copy is a duplicate, which a consumer has to handle anyway, and comparing `outbox-seq` drops it. Transactions would pay off for a consumer that can neither deduplicate nor compare, and then only with the lease check.
