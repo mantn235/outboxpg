@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Changed
+
+- README, Limitations, is split into what consumers must handle, what the design trades for order, and what has not been verified. The notes on `Wake` and isolation levels moved to Operations, and `LockClass` to Upgrading. New: messages are only as durable as the database's commits.
+
 ### Fixed
 
 - The documentation of `Delivery.Seq` in v0.4.0 said that a failover never moves it back. It does when committed transactions are lost: promoting an asynchronous standby that was behind, or a crash with `synchronous_commit = off`. Consumers that deduplicate by `Seq` then drop new messages without an error. The README now says when this happens and how to move the sequence forward; `bench/experiments/seq_failover.sh` measures it.

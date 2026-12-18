@@ -159,10 +159,15 @@ Use the aggregate id. `Enqueue` takes a transaction-scoped advisory lock per dis
 | Drop for good | `ob.Discard(ctx, pool, key, id)`: the only way a message leaves without being published. |
 | Unstick a leader | `ob.ForceResign(ctx, pool)`: the leader stops within `LeaseRenew`; a new one starts within `LeaseTTL`. |
 | Least-privilege roles | `ob.GrantSQL("app_producer", "app_relay")` returns the GRANTs: the producer may only call `enqueue()`; the relay role runs the relay and the operator calls. Neither needs to own the schema. Run it as the owner, which must not be a superuser, after each `Migrate` that changes the version. Grant nobody else `INSERT` on `messages`, not even on some columns: that skips the per-key lock. `ob.CheckPrivileges(ctx, pool)` checks both rules and returns `ErrUnsafePrivileges` with what it found ([SECURITY.md](SECURITY.md)). |
-| After a restore | Run `Migrate` as the owner again: it analyzes the outbox tables when they have no planner statistics, without which the relay's read sorts the whole backlog ([DESIGN §8](docs/DESIGN.md#8-degradation-under-long-transactions)). With your own migration tool, run `ANALYZE` on `messages`, `holds` and `delays` once. |
+| After a restore, or a failover that lost commits | If consumers deduplicate by `Seq`, move the sequence forward before producers write (see [Deduplicating by `Seq`](#writing-a-publisher)). After a restore, also run `Migrate` as the owner again: it analyzes the outbox tables when they have no planner statistics, without which the relay's read sorts the whole backlog ([DESIGN §8](docs/DESIGN.md#8-degradation-under-long-transactions)). With your own migration tool, run `ANALYZE` on `messages`, `holds` and `delays` once. |
 | Metrics, tracing and logs | `RelayConfig.Observer` receives an `Event` per publish, failure, dead message, pass, leadership change and breaker change. A failure carries its `FailureClass` (transient, permanent, retry_after, unavailable, aborted), a stable metric label. Events never carry payloads or headers. It is the only hook: log from it ([example](example_test.go)). |
 
 Defaults: poll 250 ms, backing off to 1 s when idle; read window 1,000 rows or 32 MiB; 64 keys in flight; 20 attempts with jittered exponential backoff (100 ms up to 30 s); lease 10 s, renewed every 3 s; 10 s shutdown grace.
+
+Two behaviours to know:
+
+- **`Wake` is local.** It starts a pass only in the relay of the same process. With several replicas, an event committed on a standby replica after an idle period waits for the leader's next poll: measured 4.5–4.8 s with a 5 s `IdleInterval`, and 0.5–0.8 s with the 1 s default.
+- **REPEATABLE READ and SERIALIZABLE:** a transaction that waited on another's key lock may fail with a serialization error when it then touches the rows that transaction changed. That is normal for those levels; retry as you already do.
 
 ## Performance
 
@@ -183,13 +188,21 @@ Throughput per key is bounded by 1 / broker ack latency, because each message wa
 
 ## Limitations
 
-- **A paused leader can overlap with its successor.** The relay stops publishing before its lease can expire, by its own clock. A process frozen for longer than the lease (a VM pause, `SIGSTOP`) can still finish an in-flight publish after a successor started. This can reorder a key or duplicate a message. Its database writes are fenced by the lease term, but its broker sends are not. The failover tests freeze a leader past its lease: the two leaders overlapped every time, with about 300 duplicates and, in three runs, no reordering. Keep `LeaseTTL` well above your worst pause.
+Notes on running it (`Wake`, isolation levels) are under [Operations](#operations), and `LockClass` under [Upgrading](#upgrading).
+
+**What your consumers must handle.** Any outbox has these; here is what they look like in this one.
+
 - **Order is per key, first publication only.** Consumers must deduplicate, and must tolerate an old duplicate arriving after a newer message. Keeping the last `Delivery.Seq` per key does both (see Publishing).
-- **One leader per database schema.** Throughput is that of one relay, by design; this keeps order simple. Use separate schemas to split independent streams.
-- **REPEATABLE READ and SERIALIZABLE:** a transaction that waited on another's key lock may fail with a serialization error when it then touches the rows that transaction changed. That is normal for those levels; retry as you already do.
 - **Duplicates on failover are bounded by one read window, not by the publishes in flight.** Acknowledged rows are deleted at the end of each pass, in one statement, so a leader that crashes mid-pass leaves them to be published again. Measured: 112–124 duplicates when a leader with 800 pending messages was killed with `kill -9`. A smaller `ReadWindow` lowers the bound and costs throughput.
-- **`Wake` is local.** It starts a pass only in the relay of the same process. With several replicas, an event committed on a standby replica after an idle period waits for the leader's next poll: measured 4.5–4.8 s with a 5 s `IdleInterval`, and 0.5–0.8 s with the 1 s default.
-- **`LockClass` is fixed when the schema reaches version 2.** `Migrate` records the class of the `Outbox` that runs it, and producers' own `Config.LockClass` is ignored from then on; run that `Migrate` with the class your producers used. Changing the class later is not supported. On a schema still at version 1 (v0.1.x), every producer must use the same `LockClass`, or a key can be published out of order.
+- **A paused leader can overlap with its successor.** The relay stops publishing before its lease can expire, by its own clock. A process frozen for longer than the lease (a VM pause, `SIGSTOP`) can still finish an in-flight publish after a successor started. This can reorder a key or duplicate a message. Its database writes are fenced by the lease term, but its broker sends are not. The failover tests freeze a leader past its lease: the two leaders overlapped every time, with about 300 duplicates and, in three runs, no reordering. Keep `LeaseTTL` well above your worst pause. The relay cannot close this alone, and Kafka's transactions close it only in part, at a cost ([measured](examples/kafka/README.md#fencing-with-transactions)). Consumers that deduplicate by `Seq` are not affected by it.
+- **The outbox is as durable as its database.** The relay publishes a row as soon as it is committed and visible. If PostgreSQL then loses that commit, as when an asynchronous standby that was behind is promoted, committed messages that were not yet published are gone, and consumers may hold events whose data no longer exists. `Seq` also goes back (see [Deduplicating by `Seq`](#writing-a-publisher)). Use synchronous replication if you cannot accept that.
+
+**What the design trades for order.**
+
+- **One leader per database schema.** Throughput is that of one relay, by design; this keeps order simple. Use separate schemas to split independent streams.
+
+**What has not been verified.**
+
 - **Verified only on one machine.** An 8-hour soak with Kafka 4.4 and PostgreSQL 18, killing the leader, Kafka and PostgreSQL in turn, lost and reordered nothing in 8.5 million messages, with 461 duplicates ([result](examples/kafka/README.md#the-soak-test)). It used a single Kafka broker on a laptop. Replicated Kafka, managed PostgreSQL and cloud volumes have not been tested.
 
 ## Compatibility
@@ -209,6 +222,8 @@ Each build knows a schema version, and runs on a database at that version, or at
 1. Run `Migrate` of v0.2 with the same `Config.LockClass` your producers use (the default, unless you changed it). It records that class in `enqueue()`, makes `enqueue()` a `SECURITY DEFINER` function, and revokes table-level `INSERT` on `messages` from every role but the owner. Check that the owner is not a superuser, and that no role keeps a column-level `INSERT` grant: `CheckPrivileges` does both (v0.4.0 or later; [SECURITY.md](SECURITY.md) has the query for older versions). `Migrate` checks neither.
 2. Run `GrantSQL` of v0.2. The producer no longer needs `INSERT` or the sequence.
 3. Roll out v0.2. A v0.1.x replica keeps working until it is replaced, but refuses to start again on schema 2, so replace rather than restart it.
+
+**`LockClass` is fixed when the schema reaches version 2.** `Migrate` records the class of the `Outbox` that runs it, and producers' own `Config.LockClass` is ignored from then on; run that `Migrate` with the class your producers used. Changing the class later is not supported. On a schema still at version 1 (v0.1.x), every producer must use the same `LockClass`, or a key can be published out of order.
 
 Anything that inserted into `messages` directly, instead of through `Enqueue`, stops working at step 1. That is intended: such inserts skipped the per-key lock.
 
