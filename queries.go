@@ -206,7 +206,9 @@ const sqlStats = `SELECT
      SELECT xact_start FROM pg_catalog.pg_stat_activity
       WHERE backend_xmin IS NOT NULL AND pid <> pg_catalog.pg_backend_pid()
      UNION ALL
-     SELECT prepared FROM pg_catalog.pg_prepared_xacts) AS x(t))`
+     SELECT prepared FROM pg_catalog.pg_prepared_xacts) AS x(t)),
+  (SELECT coalesce(max(age(xmin)), 0)::int8 FROM pg_catalog.pg_replication_slots
+    WHERE xmin IS NOT NULL)`
 
 // buildQueries renders every statement for one schema.
 func buildQueries(render func(string) string) queries {

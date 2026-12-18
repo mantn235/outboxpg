@@ -204,6 +204,12 @@ type Stats struct {
 	// A prepared transaction has no session, and holds back vacuum until it is
 	// committed or rolled back. Long ones make the relay's reads slower.
 	OldestTransaction time.Duration
+	// SlotXminAge is the age, in transactions, of the oldest xmin that a
+	// replication slot holds, or zero. A physical slot of a standby with
+	// hot_standby_feedback holds one, and keeps it when the standby is gone:
+	// it holds back vacuum like an open transaction, with no session to see
+	// in pg_stat_activity. Alert when it keeps growing.
+	SlotXminAge int64
 }
 
 // Stats reads monitoring numbers. Its cost grows with the table, so call it
@@ -217,7 +223,7 @@ func (o *Outbox) Stats(ctx context.Context, db DB) (Stats, error) {
 	var leader *string
 	var term *int64
 	if err := db.QueryRow(ctx, o.q.stats).Scan(&s.Pending, &s.Dead, &s.HeldKeys, &due, &hold,
-		&leader, &term, &s.DeadTuples, &xact); err != nil {
+		&leader, &term, &s.DeadTuples, &xact, &s.SlotXminAge); err != nil {
 		return s, dbError("stats", err)
 	}
 	s.OldestDue = seconds(due)

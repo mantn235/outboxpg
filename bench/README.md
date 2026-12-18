@@ -8,6 +8,7 @@ Two kinds of measurement live here:
 | Package benchmarks | [../bench_test.go](../bench_test.go) (`go test -bench`) | `Enqueue` and the relay on top of PostgreSQL. |
 | Degradation | [experiments/head_scan.sh](experiments/head_scan.sh) | The relay's head read while a long transaction keeps deleted rows alive. |
 | Planner statistics | [experiments/read_plan.sh](experiments/read_plan.sh) | The relay's read on a backlog when `holds` and `delays` were never analyzed. |
+| Slot xmin | [experiments/slot_xmin.sh](experiments/slot_xmin.sh) | A replication slot that keeps a gone standby's xmin, as `Stats.SlotXminAge` reports it. |
 
 Everything uses the standard libpq variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`), or `OUTBOXPG_TEST_DSN` for Go. Point them at a **scratch database**: the scripts create and drop their own tables (`bench_ob`, `bench_head`), and the Go benchmarks use random `obtest_*` schemas.
 
@@ -16,6 +17,7 @@ Everything uses the standard libpq variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGD
 CLIENTS="1 8 32" SECONDS_PER_RUN=10 BACKLOG=1000000 bench/ceiling/run.sh
 DEAD=200000 bench/experiments/head_scan.sh
 BACKLOG=200000 bench/experiments/read_plan.sh
+bench/experiments/slot_xmin.sh   # needs the cluster of scripts/testdb.sh
 
 # The package
 export OUTBOXPG_TEST_DSN='host=... dbname=...'

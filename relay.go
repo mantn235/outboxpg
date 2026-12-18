@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"runtime/pprof"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -219,16 +220,30 @@ var errSchemaChanged = errors.New("outboxpg: schema changed while the relay was 
 // relay's role lacks a privilege (a *pgconn.PgError with code 42501). The
 // leader re-checks the version on every lease renewal, so a migration to a
 // version this build cannot run on also ends Run, within LeaseRenew.
+//
+// The relay's goroutines carry the pprof labels outboxpg=relay and
+// outboxpg_schema=<Config.Schema>, so CPU and goroutine profiles can tell
+// the relay apart from the rest of the program.
 func (r *Relay) Run(ctx context.Context) error {
 	if !r.runMu.CompareAndSwap(false, true) {
 		return ErrRelayRunning
 	}
 	defer r.runMu.Store(false)
+	var err error
+	pprof.Do(ctx, pprof.Labels("outboxpg", "relay", "outboxpg_schema", r.o.schema), func(ctx context.Context) {
+		err = r.run(ctx)
+	})
+	return err
+}
 
+// run is Run, inside the pprof labels.
+func (r *Relay) run(ctx context.Context) error {
 	retry := newDelay(r.cfg.PollInterval, 30*time.Second)
 	for {
-		if ctx.Err() != nil {
+		select {
+		case <-ctx.Done():
 			return nil
+		default:
 		}
 		err := r.o.checkSchema(ctx, r.db)
 		if err == nil {
