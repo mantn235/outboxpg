@@ -38,7 +38,7 @@ Why advisory locks rather than a row lock on a keys table: no extra table, no ex
 - `enqueue()` locks in the class recorded when the migration ran, and ignores its `lock_class` argument, which stays in the signature so builds of version 1 still call it.
 - `enqueue()` is `SECURITY DEFINER`, running as the schema owner, with its `search_path` pinned and no dynamic SQL. `INSERT` on `messages` is revoked from every role but the owner, and `EXECUTE` on `enqueue()` from `PUBLIC`, which PostgreSQL grants by default. A producer needs only `USAGE` on the schema and `EXECUTE` on the function, so `enqueue()` is the only way to insert.
 
-The lock keys stay the Go FNV-1a hashes the caller passes, so locks taken before and after the migration are the same for a producer whose class is the recorded one. The owner must not be a superuser: a definer function runs with its owner's rights. `TestNonSuperuserOwner` runs that setup end to end.
+The lock keys stay the Go FNV-1a hashes the caller passes, so locks taken before and after the migration are the same for a producer whose class is the recorded one. The owner must not be a superuser: a definer function runs with its owner's rights. `TestNonSuperuserOwner` runs that setup end to end. Neither that nor "no other role can insert" is enforced by `Migrate`: the migration revokes the table-level grants that exist when it runs, not column-level grants or later ones. [SECURITY.md](../SECURITY.md) gives the reasons and a query that checks both.
 
 The sequence uses `CACHE 1`. Cached sequence values interleave across sessions, which is harmless for correctness but makes `seq` order further from commit order across keys, and makes the measurements harder to reason about.
 

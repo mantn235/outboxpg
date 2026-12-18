@@ -430,7 +430,9 @@ func (noBegin) Begin(context.Context) (pgx.Tx, error) {
 // are quoted, so pass them exactly as they are named in the database.
 //
 // The producer needs no privilege on the tables: enqueue() runs as the
-// schema owner. The owner must not be a superuser.
+// schema owner. The owner must not be a superuser, and no other role may hold
+// INSERT on messages, table-level or on some columns; Migrate checks neither
+// (SECURITY.md).
 func (o *Outbox) GrantSQL(producer, relay string) string {
 	p := pgx.Identifier{producer}.Sanitize()
 	r := pgx.Identifier{relay}.Sanitize()

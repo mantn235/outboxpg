@@ -37,4 +37,21 @@ Out of scope: the known limitations in the README, such as a leader frozen for l
 
 - **SQL.** All SQL is static, apart from one statement of the schema version 2 migration, which revokes `INSERT` on `messages` from roles read from the catalog, quoted with `quote_ident`. The schema name is checked against `^[a-z_][a-z0-9_]{0,62}$` and quoted. Every message field is a bind parameter.
 - **Logs and events.** Payloads and headers are never logged or put in events. Stored error text goes through `RelayConfig.ErrorText`, so credentials in broker errors can be redacted. It is also cut to 2 KiB.
-- **Privileges.** No superuser and no extensions are needed. `Migrate` needs `CREATE` on the database, or an existing schema it owns. The schema owner must not be a superuser: `enqueue()` is a `SECURITY DEFINER` function that runs as the owner, with a pinned `search_path` and no dynamic SQL, and `EXECUTE` on it is not left to `PUBLIC`. Producers are trusted callers: `enqueue()` takes the lock keys the library computes, so a producer role that calls it by hand with wrong keys can still break order for its own keys. It cannot skip the lock by inserting directly. At runtime the producer needs only `EXECUTE` on `enqueue()`, and the relay only DML on the outbox tables; `GrantSQL` returns the exact GRANTs, and `TestLeastPrivilegeRoles` checks them.
+- **Privileges.** No superuser and no extensions are needed. `Migrate` needs `CREATE` on the database, or an existing schema it owns. The schema owner must not be a superuser: `enqueue()` is a `SECURITY DEFINER` function that runs as the owner, with a pinned `search_path` and no dynamic SQL, and `EXECUTE` on it is not left to `PUBLIC`. Producers are trusted callers: `enqueue()` takes the lock keys the library computes, so a producer role that calls it by hand with wrong keys can still break order for its own keys. It cannot skip the lock by inserting directly, as long as no other role holds `INSERT` on `messages` (see below). At runtime the producer needs only `EXECUTE` on `enqueue()`, and the relay only DML on the outbox tables; `GrantSQL` returns the exact GRANTs, and `TestLeastPrivilegeRoles` checks them.
+- **Two rules `Migrate` does not enforce.**
+  - *The owner is not a superuser.* `Migrate` does not check it: test and development databases often run as a superuser, and with a static function body refusing them would add little. Use an owner that is not a superuser in production; a trigger or other code someone later adds on `messages` would otherwise run with superuser rights inside `enqueue()`.
+  - *No other role can insert into `messages`.* The schema version 2 migration revokes the table-level `INSERT` grants that exist when it runs. It does not revoke column-level grants (`GRANT INSERT (col, ...)`), and it cannot prevent grants made later; either lets that role insert directly and skip the per-key lock (verified on PostgreSQL 18.7, 2026-12-18). This query lists every role other than the owner that can insert, table-level or column-level; it should return no rows:
+
+    ```sql
+    SELECT DISTINCT CASE x.grantee WHEN 0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END AS role
+    FROM (SELECT c.relacl AS acl, c.relowner AS owner
+            FROM pg_class c WHERE c.oid = 'outboxpg.messages'::regclass
+          UNION ALL
+          SELECT a.attacl, c.relowner
+            FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+           WHERE a.attrelid = 'outboxpg.messages'::regclass AND a.attacl IS NOT NULL) s,
+         aclexplode(s.acl) x
+    WHERE x.privilege_type = 'INSERT' AND x.grantee <> s.owner;
+    ```
+
+    Replace `outboxpg` with your `Config.Schema`. Members of the owner role, and superusers, can always insert.
