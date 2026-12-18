@@ -101,10 +101,12 @@ func (c *counter) take() map[string]any {
 }
 
 // relay runs one relay with the default RelayConfig, so the soak measures
-// the defaults, and restarts it if Run returns an error.
+// the defaults, and restarts it if Run returns an error. -max-in-flight-keys
+// overrides one setting, for scripts/drain.sh.
 func relay(ctx context.Context, args []string) error {
 	fs := commonFlags("relay")
 	holder := fs.String("holder", "", "lease holder name")
+	inFlight := fs.Int("max-in-flight-keys", 0, "RelayConfig.MaxInFlightKeys (0 for the default)")
 	_ = fs.Parse(args)
 
 	ob, err := newOutbox()
@@ -123,7 +125,7 @@ func relay(ctx context.Context, args []string) error {
 	defer cl.Close()
 
 	c := &counter{n: map[string]int64{}}
-	r, err := ob.NewRelay(pool, kafkaoutbox.New(cl, topic), outboxpg.RelayConfig{Holder: *holder, Observer: c})
+	r, err := ob.NewRelay(pool, kafkaoutbox.New(cl, topic), outboxpg.RelayConfig{Holder: *holder, Observer: c, MaxInFlightKeys: *inFlight})
 	if err != nil {
 		return err
 	}

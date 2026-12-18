@@ -168,7 +168,7 @@ Measured on 2026-12-17 on a laptop (Apple M4, 10 cores; PostgreSQL 18.7, `fsync=
 
 Throughput per key is bounded by 1 / broker ack latency, because each message waits for the previous one of its key. That is the price of per-key order. Pipelining several messages of one key per round trip is not offered: it would need a publisher contract for partial acknowledgement, and no measurement has shown the need yet.
 
-**More than one leader's worth.** One leader per schema is the design: it keeps per-key order without coordination ([DESIGN §5](docs/DESIGN.md#5-leadership)). When one leader is not enough, shard by schema: give each shard its own `Config.Schema`, `Migrate` each, run one relay per schema, and have producers pick the schema by a stable hash of the key. Order holds within a key as long as the key always maps to the same schema; moving keys between shards needs the old shard drained first. Each schema has its own lease, `Stats` and dead messages, so monitor each. This has not been measured.
+**More than one leader's worth.** One leader per schema is the design: it keeps per-key order without coordination ([DESIGN §5](docs/DESIGN.md#5-leadership)). When one leader is not enough, shard by schema: give each shard its own `Config.Schema`, `Migrate` each, run one relay per schema, and have producers pick the schema by a stable hash of the key. Order holds within a key as long as the key always maps to the same schema; moving keys between shards needs the old shard drained first. Each schema has its own lease, `Stats` and dead messages, so monitor each. Sharding has not been measured. Before sharding, try a higher `MaxInFlightKeys`: draining into a single-broker Kafka on a laptop, 64 gave 3.7k–3.9k msg/s and 256 gave 4.6k–8.1k ([bench](bench/README.md#draining-into-kafka)).
 
 ## Limitations
 
@@ -179,7 +179,7 @@ Throughput per key is bounded by 1 / broker ack latency, because each message wa
 - **Duplicates on failover are bounded by one read window, not by the publishes in flight.** Acknowledged rows are deleted at the end of each pass, in one statement, so a leader that crashes mid-pass leaves them to be published again. Measured: 112–124 duplicates when a leader with 800 pending messages was killed with `kill -9`. A smaller `ReadWindow` lowers the bound and costs throughput.
 - **`Wake` is local.** It starts a pass only in the relay of the same process. With several replicas, an event committed on a standby replica after an idle period waits for the leader's next poll: measured 4.5–4.8 s with a 5 s `IdleInterval`, and 0.5–0.8 s with the 1 s default.
 - **`LockClass` is fixed when the schema reaches version 2.** `Migrate` records the class of the `Outbox` that runs it, and producers' own `Config.LockClass` is ignored from then on; run that `Migrate` with the class your producers used. Changing the class later is not supported. On a schema still at version 1 (v0.1.x), every producer must use the same `LockClass`, or a key can be published out of order.
-- **Not yet verified:** a soak test with real brokers.
+- **Verified only on one machine.** An 8-hour soak with Kafka 4.4 and PostgreSQL 18, killing the leader, Kafka and PostgreSQL in turn, lost and reordered nothing in 8.5 million messages, with 461 duplicates ([result](examples/kafka/README.md#the-soak-test)). It used a single Kafka broker on a laptop. Replicated Kafka, managed PostgreSQL and cloud volumes have not been tested.
 
 ## Compatibility
 
