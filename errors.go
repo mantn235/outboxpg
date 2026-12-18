@@ -28,6 +28,10 @@ var (
 	ErrNotDead = errors.New("outboxpg: no such dead message")
 	// ErrRelayRunning reports a second concurrent call to Relay.Run.
 	ErrRelayRunning = errors.New("outboxpg: relay is already running")
+	// ErrUnsafePrivileges reports privileges that let a role skip the per-key
+	// lock or run enqueue() with more rights than it should. The error text
+	// lists each finding. See CheckPrivileges.
+	ErrUnsafePrivileges = errors.New("outboxpg: unsafe privileges")
 )
 
 // FailureClass is how the relay treated a failed publish: whether it counted

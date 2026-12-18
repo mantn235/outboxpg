@@ -3,8 +3,11 @@ package outboxpg
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 	"uuid"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // DeadMessage is a message that failed permanently or ran out of attempts.
@@ -146,6 +149,34 @@ func (o *Outbox) ForceResign(ctx context.Context, db DB) error {
 		return dbError("force resign", err)
 	}
 	return nil
+}
+
+// CheckPrivileges checks the rules that keep enqueue() the only way into the
+// outbox (SECURITY.md): its owner is not a superuser, no other role holds
+// INSERT on messages, table-level or on some columns, no role other than a
+// superuser is a member of the owner, and PUBLIC may not execute enqueue().
+// Migrate enforces none of them, since grants can change after it ran.
+//
+// It returns nil when all hold, and otherwise an error that wraps
+// ErrUnsafePrivileges and lists every finding. Superusers can always insert
+// and are not reported. Any role can run it: it reads only system catalogs.
+// Call it after Migrate and GrantSQL, for example from a deployment check.
+func (o *Outbox) CheckPrivileges(ctx context.Context, db DB) error {
+	if err := o.checkSchema(ctx, db); err != nil {
+		return err
+	}
+	rows, err := db.Query(ctx, sqlCheckPrivileges, o.schema)
+	if err != nil {
+		return dbError("check privileges", err)
+	}
+	findings, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return dbError("check privileges", err)
+	}
+	if len(findings) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%w: %s", ErrUnsafePrivileges, strings.Join(findings, "; "))
 }
 
 // Stats is a point-in-time view for monitoring.
