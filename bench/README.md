@@ -9,6 +9,8 @@ Two kinds of measurement live here:
 | Degradation | [experiments/head_scan.sh](experiments/head_scan.sh) | The relay's head read while a long transaction keeps deleted rows alive. |
 | Planner statistics | [experiments/read_plan.sh](experiments/read_plan.sh) | The relay's read on a backlog when `holds` and `delays` were never analyzed. |
 | Slot xmin | [experiments/slot_xmin.sh](experiments/slot_xmin.sh) | A replication slot that keeps a gone standby's xmin, as `Stats.SlotXminAge` reports it. |
+| `SECURITY DEFINER` | [experiments/definer_cost.sh](experiments/definer_cost.sh) | What `SECURITY DEFINER` and the pinned `search_path` cost `enqueue()`. |
+| Drain into Kafka | [examples/kafka/scripts/drain.sh](../examples/kafka/scripts/drain.sh) | How fast one leader drains a backlog into a real Kafka. Needs Docker. |
 
 Everything uses the standard libpq variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`), or `OUTBOXPG_TEST_DSN` for Go. Point them at a **scratch database**: the scripts create and drop their own tables (`bench_ob`, `bench_head`), and the Go benchmarks use random `obtest_*` schemas.
 
@@ -97,6 +99,30 @@ An earlier note in PROBLEM.md gave 0.9 ms for the first case. That figure was no
 
 `Migrate` analyzes the tables when one of them was never analyzed, from v0.3.0 (docs/DESIGN.md §8). `BenchmarkRelayDrain` builds a fresh schema each run, so its `ack=0s` numbers above were taken without these statistics.
 
+### `SECURITY DEFINER`
+
+`experiments/definer_cost.sh` on 2026-12-19 (PostgreSQL 18.7, the `fsync=off` cluster of `scripts/testdb.sh`, so the commit hides less of the function's cost). One client, one message per call, 9 rounds of 10 s, the four variants interleaved:
+
+| Variant | Median tps | Against `invoker` |
+|---|---|---|
+| `SECURITY DEFINER`, `SET search_path` (version 2) | 28,470 | −2.4 % |
+| `SECURITY DEFINER` only | 29,395 | +0.7 % |
+| `SET search_path` only | 28,975 | −0.7 % |
+| neither (as version 1) | 29,183 | — |
+
+The difference, about 1 µs per call, is smaller than the spread between rounds of one variant (26.1k–30.1k for version 2; one round was disturbed and fell to 16k for two variants). So `SECURITY DEFINER` does not explain a slowdown larger than a few percent.
+
+### Draining into Kafka
+
+`examples/kafka/scripts/drain.sh` on 2026-12-19: 223k–233k messages of about 256 bytes over 1,000 keys, enqueued with no relay running, then one relay with the default `RelayConfig` except `MaxInFlightKeys`. Kafka 4.4.0, one broker, `acks=all`; PostgreSQL 18; both in a Docker Desktop VM with 1 CPU that other containers share. Three runs each, interleaved:
+
+| `MaxInFlightKeys` | Messages per second | Mean publish time |
+|---|---|---|
+| 64 (default) | 3,736 / 3,738 / 3,865 | 14 ms |
+| 256 | 4,610 / 7,120 / 8,105 | 22 ms |
+
+At 64 the relay is near its bound of 64 / 14 ms = 4.5k/s: the wait for the broker limits it, and more keys in flight help. These are numbers of this VM, not of Kafka or of outboxpg in production.
+
 ### Failover
 
 `failover_test.go`, with two relays in child processes, 800 messages over 20 keys, `LeaseTTL` 1 s, `LeaseRenew` 100 ms, and a table standing in for the broker. Three runs:
@@ -110,6 +136,6 @@ An earlier note in PROBLEM.md gave 0.9 ms for the first case. That figure was no
 ## Not measured yet
 
 - Cloud volumes such as RDS gp3, where commit latency is higher.
-- A real broker, with Kafka `acks=all`.
-- PgBouncer in transaction mode.
-- A soak of hours with a long transaction.
+- A replicated Kafka. The runs above use one broker, so `acks=all` waits for the leader only.
+- Throughput through PgBouncer. CI only checks that the tests pass behind it.
+- A soak of hours with a long transaction. The 8-hour soak in [examples/kafka](../examples/kafka/README.md) has none.
