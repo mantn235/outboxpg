@@ -10,6 +10,7 @@ Two kinds of measurement live here:
 | Planner statistics | [experiments/read_plan.sh](experiments/read_plan.sh) | The relay's read on a backlog when `holds` and `delays` were never analyzed. |
 | Slot xmin | [experiments/slot_xmin.sh](experiments/slot_xmin.sh) | A replication slot that keeps a gone standby's xmin, as `Stats.SlotXminAge` reports it. |
 | `SECURITY DEFINER` | [experiments/definer_cost.sh](experiments/definer_cost.sh) | What `SECURITY DEFINER` and the pinned `search_path` cost `enqueue()`. |
+| Sequence after failover | [experiments/seq_failover.sh](experiments/seq_failover.sh) | Whether the outbox sequence, and so `Delivery.Seq`, can go back after a crash or a promotion. |
 | Drain into Kafka | [examples/kafka/scripts/drain.sh](../examples/kafka/scripts/drain.sh) | How fast one leader drains a backlog into a real Kafka. Needs Docker. |
 
 Everything uses the standard libpq variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`), or `OUTBOXPG_TEST_DSN` for Go. Point them at a **scratch database**: the scripts create and drop their own tables (`bench_ob`, `bench_head`), and the Go benchmarks use random `obtest_*` schemas.
@@ -98,6 +99,19 @@ An earlier note in PROBLEM.md gave 0.9 ms for the first case. That figure was no
 | 20k | analyzed | 19 | 1.1–1.2 ms |
 
 `Migrate` analyzes the tables when one of them was never analyzed, from v0.3.0 (docs/DESIGN.md §8). `BenchmarkRelayDrain` builds a fresh schema each run, so its `ack=0s` numbers above were taken without these statistics.
+
+### The sequence after a crash or a failover
+
+`experiments/seq_failover.sh` on 2026-12-19, PostgreSQL 18.7. 40 rows, then 100 more; "seen" is the highest `seq` visible on the primary before it broke, which a relay may have published.
+
+| Case | Seen | Highest row that survived | Next `seq` | |
+|---|---|---|---|---|
+| Crash, `synchronous_commit = on` | 140 | 140 | 166 | forward |
+| Crash, `synchronous_commit = off`, WAL not flushed | 140 | 40 | 67 | **back** |
+| Promote a standby that had caught up | 140 | 140 | 166 | forward |
+| Promote an asynchronous standby cut off after 40 | 140 | 40 | 67 | **back** |
+| The same with synchronous replication | 40 | 40 | 67 | forward: the 100 commits never became visible |
+| Asynchronous and behind, then `setval` | 140 | 40 | 1,000,067 | forward |
 
 ### `SECURITY DEFINER`
 

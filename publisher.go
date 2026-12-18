@@ -20,9 +20,13 @@ type Delivery struct {
 	//
 	// Seq comes from a PostgreSQL sequence: it has gaps, so a gap is not a
 	// lost message, and it only compares within one schema of one database.
-	// A crash or a failover moves the sequence forward, never back. A
-	// point-in-time recovery or a restore from backup can move it back; after
-	// one, reset the consumers' last Seq or they will drop new messages.
+	//
+	// The sequence goes back when the database loses committed transactions:
+	// a failover to an asynchronous standby that was behind, a crash with
+	// synchronous_commit off, a point-in-time recovery, a restore. New
+	// messages then reuse numbers consumers have seen, and consumers drop
+	// them. Before producers write to such a database, move the sequence past
+	// every number handed out; see "Deduplicating by Seq" in the README.
 	Seq int64
 }
 

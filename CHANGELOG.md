@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Fixed
+
+- The documentation of `Delivery.Seq` in v0.4.0 said that a failover never moves it back. It does when committed transactions are lost: promoting an asynchronous standby that was behind, or a crash with `synchronous_commit = off`. Consumers that deduplicate by `Seq` then drop new messages without an error. The README now says when this happens and how to move the sequence forward; `bench/experiments/seq_failover.sh` measures it.
+
 ## [0.4.0] - 2026-12-19
 
 The schema stays at version 2; no migration is needed.
