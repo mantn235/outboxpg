@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Fixed
+
+- A leader cut off from the database could keep publishing up to one `LeaseRenew` past its local expiry (`LeaseTTL − LeaseRenew` after the last good renewal), because it checked only when a renewal returned, on renew ticks. With the defaults the local expiry falls between ticks, so 2 of the 3 s safety margin were lost. A timer now ends the term at the local expiry, and a renewal never runs past it. The leader still stopped before the database expired the lease.
+
 ## [0.3.0] - 2026-12-18
 
 ### Added

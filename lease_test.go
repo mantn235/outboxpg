@@ -144,7 +144,10 @@ func testLeaderCutOff(t *testing.T, cutOff func(*stallDialer)) {
 	enqueue(t, o, ms...)
 
 	cfg := fastRelay(nil)
-	cfg.LeaseTTL, cfg.LeaseRenew = 3*time.Second, 500*time.Millisecond
+	// LeaseTTL − LeaseRenew is not a multiple of LeaseRenew, as with the
+	// defaults (10 s and 3 s), so the local expiry falls between two renew
+	// ticks and a check made only on ticks would miss it.
+	cfg.LeaseTTL, cfg.LeaseRenew = 3*time.Second, 700*time.Millisecond
 	const per = 20 * time.Millisecond // 400 messages take 8 s, longer than the lease
 
 	var d stallDialer
@@ -182,6 +185,13 @@ func testLeaderCutOff(t *testing.T, cutOff func(*stallDialer)) {
 	stop := last.Round(0) // wall clock, to compare with expires_at
 	t.Logf("old leader stopped %v after its local expiry, %v before the lease expired; standby started %v later",
 		stop.Sub(localExpiry), expires.Sub(stop), takeover.Sub(last))
+	// The relay's local expiry is at most localExpiry, since it starts the
+	// clock before the database does. A timer ends the term there, so the
+	// last publish ends within scheduling noise of it, however the renewals
+	// fail.
+	if late := stop.Sub(localExpiry); late > 100*time.Millisecond {
+		t.Errorf("old leader published until %v after its local expiry", late)
+	}
 	if !stop.Before(expires) {
 		t.Errorf("old leader published until %v after its lease expired", stop.Sub(expires))
 	}
