@@ -114,6 +114,40 @@ func TestRelayRetriesInOrder(t *testing.T) {
 	}
 }
 
+// TestRelayDeliverySeq checks that Seq grows with commit order within a key
+// and stays the same on every attempt of one message.
+func TestRelayDeliverySeq(t *testing.T) {
+	o := newOutbox(t, Config{})
+	enqueue(t, o, msg("a", "1"), msg("b", "1"))
+	enqueue(t, o, msg("a", "2"))
+	var mu sync.Mutex
+	seen := map[string][]int64{}
+	var fails atomic.Int32
+	rec := newRecorder(t, func(_ context.Context, d Delivery) error {
+		mu.Lock()
+		seen[d.Key+"/"+string(d.Payload)] = append(seen[d.Key+"/"+string(d.Payload)], d.Seq)
+		mu.Unlock()
+		if d.Key == "a" && string(d.Payload) == "1" && fails.Add(1) <= 2 {
+			return errors.New("flaky")
+		}
+		return nil
+	})
+	runRelay(t, newRelay(t, o, rec, fastRelay(nil)))
+	waitFor(t, 15*time.Second, "deliveries", func() bool { return rec.n() == 3 })
+	mu.Lock()
+	defer mu.Unlock()
+	a1, a2 := seen["a/1"], seen["a/2"]
+	if len(a1) != 3 || a1[0] <= 0 || a1[1] != a1[0] || a1[2] != a1[0] {
+		t.Fatalf("a/1 seq over attempts = %v, want three equal positive values", a1)
+	}
+	if len(a2) != 1 || a2[0] <= a1[0] {
+		t.Fatalf("a/2 seq = %v, want one value above %d", a2, a1[0])
+	}
+	if b := seen["b/1"]; len(b) != 1 || b[0] <= 0 || b[0] == a1[0] {
+		t.Fatalf("b/1 seq = %v", b)
+	}
+}
+
 func TestRelayFailedEventCarriesDuration(t *testing.T) {
 	o := newOutbox(t, Config{})
 	enqueue(t, o, msg("a", "1"))

@@ -10,7 +10,7 @@ Versions checked on 2026-12-18: franz-go v1.22.4, Kafka 4.4.0 (`apache/kafka` im
 |---|---|
 | Durable acceptance | franz-go's defaults: `acks=all` and idempotent writes. Keep them. |
 | Per-key order | `Delivery.Key` is the record key, so the default partitioner keeps a key on one partition. An empty key leaves the record unkeyed. |
-| Deduplication | `Delivery.ID` goes in the `outbox-id` header, `Delivery.Type` in `outbox-type`, then the message's headers in key order. |
+| Deduplication | `Delivery.ID` goes in the `outbox-id` header, `Delivery.Type` in `outbox-type`, `Delivery.Seq` in `outbox-seq` (decimal), then the message's headers in key order. A consumer keeps the highest `outbox-seq` per record key and drops anything at or below it. |
 | Honour `ctx` | `Publish` returns `ctx.Err()` when `ctx` ends, even if the client still holds the record. |
 | Error classes | `Classify`: `Permanent` for a record the broker rejects (`MESSAGE_TOO_LARGE`, `INVALID_RECORD`, …), `Unavailable` for errors every record would get (authorization, unknown topic, closed client, network), the error as is for the rest. |
 

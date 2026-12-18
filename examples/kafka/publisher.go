@@ -19,6 +19,7 @@ import (
 	"errors"
 	"net"
 	"slices"
+	"strconv"
 
 	"github.com/mantn235/outboxpg"
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -29,6 +30,7 @@ import (
 const (
 	HeaderID   = "outbox-id"   // Delivery.ID, for consumer deduplication
 	HeaderType = "outbox-type" // Delivery.Type
+	HeaderSeq  = "outbox-seq"  // Delivery.Seq, in decimal
 )
 
 // Publisher sends each delivery as one Kafka record.
@@ -80,10 +82,11 @@ func (p *Publisher) Publish(ctx context.Context, d outboxpg.Delivery) error {
 
 // headers returns the outbox headers, then the message's own in key order.
 func headers(d outboxpg.Delivery) []kgo.RecordHeader {
-	hs := make([]kgo.RecordHeader, 0, len(d.Headers)+2)
+	hs := make([]kgo.RecordHeader, 0, len(d.Headers)+3)
 	hs = append(hs,
 		kgo.RecordHeader{Key: HeaderID, Value: []byte(d.ID.String())},
 		kgo.RecordHeader{Key: HeaderType, Value: []byte(d.Type)},
+		kgo.RecordHeader{Key: HeaderSeq, Value: strconv.AppendInt(nil, d.Seq, 10)},
 	)
 	keys := make([]string, 0, len(d.Headers))
 	for k := range d.Headers {

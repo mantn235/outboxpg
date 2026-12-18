@@ -94,10 +94,12 @@ Return `Permanent` only for a fault of that one message. An error every message 
 The contract, in short:
 1. Return nil only after the broker has **durably** accepted the message, for example Kafka `acks=all`.
 2. Route by `Delivery.Key`, for example as the Kafka record key, so the broker keeps per-key order.
-3. Pass `Delivery.ID` along so consumers can deduplicate. Trace context, such as a W3C `traceparent`, travels the same way: put it in `Message.Headers` when you enqueue, and copy the headers when you publish.
+3. Pass `Delivery.ID` and `Delivery.Seq` along so consumers can deduplicate (see below). Trace context, such as a W3C `traceparent`, travels the same way: put it in `Message.Headers` when you enqueue, and copy the headers when you publish.
 4. Honour `ctx`.
 
 The relay never calls `Publish` concurrently for the same key.
+
+**Deduplicating by `Seq`.** `Delivery.Seq` is the message's position in the schema's queue. Within a key it grows in commit order, and a message keeps it on every attempt, so a duplicate never carries a higher `Seq` than what came after it. A consumer that stores the last `Seq` it applied per key, in the same transaction as the effect, can drop every message at or below it. That covers both duplicates and an old duplicate arriving after a newer message, with one row per key instead of one per message. It holds within one schema of one database. `Seq` has gaps, so a gap is not a loss. A crash or a failover only moves it forward (measured: 7 before an immediate-mode shutdown, 39 after, because PostgreSQL logs 32 values ahead). A point-in-time recovery or a restore from backup can move it back: after one, reset the stored values, or consumers will drop new messages as duplicates. Unkeyed messages have no order; deduplicate them by `ID`.
 
 Check a publisher with [`publishertest.Run`](publishertest): it publishes to several keys at once, and, through hooks you provide, makes the destination reject a message, go silent and go down. It fails when a silent destination holds `Publish` past its context, or when an outage comes back `Permanent`. Durability and per-key routing depend on the broker; test them against the real one.
 
@@ -171,7 +173,7 @@ Throughput per key is bounded by 1 / broker ack latency, because each message wa
 ## Limitations
 
 - **A paused leader can overlap with its successor.** The relay stops publishing before its lease can expire, by its own clock. A process frozen for longer than the lease (a VM pause, `SIGSTOP`) can still finish an in-flight publish after a successor started. This can reorder a key or duplicate a message. Its database writes are fenced by the lease term, but its broker sends are not. The failover tests freeze a leader past its lease: the two leaders overlapped every time, with about 300 duplicates and, in three runs, no reordering. Keep `LeaseTTL` well above your worst pause.
-- **Order is per key, first publication only.** Consumers must deduplicate, and must tolerate an old duplicate arriving after a newer message.
+- **Order is per key, first publication only.** Consumers must deduplicate, and must tolerate an old duplicate arriving after a newer message. Keeping the last `Delivery.Seq` per key does both (see Publishing).
 - **One leader per database schema.** Throughput is that of one relay, by design; this keeps order simple. Use separate schemas to split independent streams.
 - **REPEATABLE READ and SERIALIZABLE:** a transaction that waited on another's key lock may fail with a serialization error when it then touches the rows that transaction changed. That is normal for those levels; retry as you already do.
 - **Duplicates on failover are bounded by one read window, not by the publishes in flight.** Acknowledged rows are deleted at the end of each pass, in one statement, so a leader that crashes mid-pass leaves them to be published again. Measured: 112–124 duplicates when a leader with 800 pending messages was killed with `kill -9`. A smaller `ReadWindow` lowers the bound and costs throughput.

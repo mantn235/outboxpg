@@ -583,7 +583,7 @@ func (r *Relay) publishAll(leaderCtx, pubCtx context.Context, chains []chain, ou
 
 // delivery builds what the publisher sees from a row. Attempt counts from 1.
 func delivery(x row) Delivery {
-	return Delivery{Message: x.msg, Attempt: x.attempts + 1, EnqueuedAt: x.enqueued}
+	return Delivery{Message: x.msg, Attempt: x.attempts + 1, EnqueuedAt: x.enqueued, Seq: x.seq}
 }
 
 // publishEach publishes the rows of c one at a time, and stops at the first
