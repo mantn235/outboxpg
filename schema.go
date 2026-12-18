@@ -183,14 +183,16 @@ CREATE TABLE IF NOT EXISTS __S__.schema_version (
 // SchemaSQL returns the DDL that installs the latest schema version, for
 // teams that apply migrations with their own tool (goose, atlas,
 // golang-migrate). Run it once, inside one transaction, on a database without
-// the outbox. To upgrade an existing outbox with such a tool, apply
-// MigrationSQL for each newer version instead.
+// the outbox. It ends with an ANALYZE of the new tables, which the relay's
+// read needs (see Migrate). To upgrade an existing outbox with such a tool,
+// apply MigrationSQL for each newer version instead.
 func (o *Outbox) SchemaSQL() string {
 	var b strings.Builder
 	b.WriteString(o.render(sqlBootstrap))
 	for _, m := range migrations {
 		b.WriteString(o.render(m.sql))
 	}
+	b.WriteString(o.render(sqlAnalyze))
 	return b.String()
 }
 
@@ -240,8 +242,9 @@ const migrateAttempts = 10
 // in one transaction. When a table lock is not granted within a short timeout,
 // or another caller created the same objects first, it retries in a new
 // transaction. On a database at a newer version that this build can still run
-// on (docs/DESIGN.md §9.1), it does nothing; on one it cannot run on, it
-// returns ErrSchemaVersion.
+// on (docs/DESIGN.md §9.1), it changes no schema object; on one it cannot run
+// on, it returns ErrSchemaVersion. In both upgrade and no-op runs it analyzes
+// the relay's tables if one of them was never analyzed, as after a restore.
 func (o *Outbox) Migrate(ctx context.Context, db DB) error {
 	return o.migrateWith(ctx, db, migrations)
 }
@@ -317,7 +320,9 @@ func (o *Outbox) migrate(ctx context.Context, db DB, ms []migration) error {
 		return fmt.Errorf("outboxpg: migrate: %w", err)
 	}
 	if st.version >= known {
-		return compatible(st, known)
+		if cerr := compatible(st, known); cerr != nil {
+			return cerr
+		}
 	}
 	for _, m := range ms {
 		if m.version <= st.version {
@@ -327,6 +332,9 @@ func (o *Outbox) migrate(ctx context.Context, db DB, ms []migration) error {
 			return fmt.Errorf("outboxpg: migrate to v%d: %w", m.version, err)
 		}
 	}
+	if err = o.analyzeIfNeverAnalyzed(ctx, tx); err != nil {
+		return fmt.Errorf("outboxpg: migrate: %w", err)
+	}
 	if _, err = tx.Exec(ctx, "SELECT pg_catalog.set_config('lock_timeout', $1, true)", prevLockTimeout); err != nil {
 		return fmt.Errorf("outboxpg: migrate: %w", err)
 	}
@@ -334,6 +342,32 @@ func (o *Outbox) migrate(ctx context.Context, db DB, ms []migration) error {
 		return fmt.Errorf("outboxpg: migrate commit: %w", err)
 	}
 	return nil
+}
+
+// sqlNeverAnalyzed counts the relay's tables that were never analyzed or
+// vacuumed: PostgreSQL records reltuples = -1 for them.
+const sqlNeverAnalyzed = `SELECT count(*) FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname = $1 AND c.relkind = 'r' AND c.reltuples < 0
+   AND c.relname IN ('messages', 'holds', 'delays')`
+
+// sqlAnalyze gives the planner statistics for the relay's tables.
+const sqlAnalyze = "ANALYZE __S__.messages, __S__.holds, __S__.delays;\n"
+
+// analyzeIfNeverAnalyzed analyzes the relay's tables when one of them was
+// never analyzed, as after a fresh install or a restore. holds and delays
+// change only when publishes fail, so autovacuum may never analyze them, and
+// without statistics the planner assumes they hold rows. It then estimates
+// that the read's anti-joins exclude almost every message and sorts the
+// whole backlog instead of walking the seq index to the window: about 100 ms
+// instead of about 1 ms per pass with 200,000 rows waiting (docs/DESIGN.md §8).
+func (o *Outbox) analyzeIfNeverAnalyzed(ctx context.Context, tx pgx.Tx) error {
+	var n int
+	if err := tx.QueryRow(ctx, sqlNeverAnalyzed, o.schema).Scan(&n); err != nil || n == 0 {
+		return err
+	}
+	_, err := tx.Exec(ctx, o.render(sqlAnalyze))
+	return err
 }
 
 // schemaState is the newest row of schema_version. version is 0 when the

@@ -7,6 +7,7 @@ Two kinds of measurement live here:
 | Ceiling model | [ceiling/](ceiling/) (pgbench) | What PostgreSQL itself does for append, head read and delete, without outboxpg. This is the bound in PROBLEM.md §6. |
 | Package benchmarks | [../bench_test.go](../bench_test.go) (`go test -bench`) | `Enqueue` and the relay on top of PostgreSQL. |
 | Degradation | [experiments/head_scan.sh](experiments/head_scan.sh) | The relay's head read while a long transaction keeps deleted rows alive. |
+| Planner statistics | [experiments/read_plan.sh](experiments/read_plan.sh) | The relay's read on a backlog when `holds` and `delays` were never analyzed. |
 
 Everything uses the standard libpq variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`), or `OUTBOXPG_TEST_DSN` for Go. Point them at a **scratch database**: the scripts create and drop their own tables (`bench_ob`, `bench_head`), and the Go benchmarks use random `obtest_*` schemas.
 
@@ -14,6 +15,7 @@ Everything uses the standard libpq variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGD
 # PostgreSQL alone
 CLIENTS="1 8 32" SECONDS_PER_RUN=10 BACKLOG=1000000 bench/ceiling/run.sh
 DEAD=200000 bench/experiments/head_scan.sh
+BACKLOG=200000 bench/experiments/read_plan.sh
 
 # The package
 export OUTBOXPG_TEST_DSN='host=... dbname=...'
@@ -79,6 +81,19 @@ PROBLEM.md §7.2 targets at least 5k msg/s at a 5 ms ack with 64 keys in flight.
 | After release and VACUUM | 3 | 0.1 ms |
 
 An earlier note in PROBLEM.md gave 0.9 ms for the first case. That figure was not reproduced, and the record now uses the numbers above.
+
+### Planner statistics
+
+`experiments/read_plan.sh` on 2026-12-18 (same laptop, PostgreSQL 18.7, throwaway cluster from `scripts/testdb.sh`, which runs with `fsync=off`; the read does not write). `messages` analyzed, 1,000 keys, window 1,000 rows. Three runs each:
+
+| Backlog | `holds` and `delays` | Buffers | Execution time |
+|---|---|---|---|
+| 200k | never analyzed | 2,945 hit, plus a sort that spills to temp files | 98–117 ms |
+| 200k | analyzed | 20 | 1.1–1.3 ms |
+| 20k | never analyzed | 40,298 | 6.9–7.2 ms |
+| 20k | analyzed | 19 | 1.1–1.2 ms |
+
+`Migrate` analyzes the tables when one of them was never analyzed, from v0.3.0 (docs/DESIGN.md §8). `BenchmarkRelayDrain` builds a fresh schema each run, so its `ack=0s` numbers above were taken without these statistics.
 
 ### Failover
 
