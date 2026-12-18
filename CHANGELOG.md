@@ -15,6 +15,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Changed
 
+- `TestReleasedMigrationsUnchanged` pins the SHA-256 of each released migration, so an edit of a released one fails CI. The pinned values match every tag since each version's release.
 - README and DESIGN say to call `Stats` on the primary (it fails on a hot standby, which cannot read the UNLOGGED lease table) and how to shard by schema when one leader is not enough.
 
 ### Fixed

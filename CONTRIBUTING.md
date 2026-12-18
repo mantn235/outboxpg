@@ -22,7 +22,7 @@ Without `OUTBOXPG_TEST_DSN` the integration tests skip; CI sets `OUTBOXPG_TEST_R
 - **Tests that fail without the change.** For a bug: a test that reproduces it. For behaviour that affects order or delivery: a case in the model-based tests (`order_test.go`), and confidence that the negative control still fails.
 - **No new dependencies** unless they are essential. The module depends only on pgx.
 - **Documentation:** doc comments on exported identifiers (the linter checks), and the README or DESIGN when behaviour changes. A line under `Unreleased` in [CHANGELOG.md](CHANGELOG.md).
-- **Schema changes** are a new migration version, never an edit of a released one.
+- **Schema changes** are a new migration version, never an edit of a released one. `TestReleasedMigrationsUnchanged` pins the SHA-256 of each released migration; when you release a new version, add its hash there.
 - **Commits** follow [Conventional Commits](https://www.conventionalcommits.org/) (`fix(relay): …`, `feat: …`); keep pull requests to one concern.
 
 ## Releases
