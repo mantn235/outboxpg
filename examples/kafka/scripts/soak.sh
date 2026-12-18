@@ -37,7 +37,9 @@ log() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" | tee -a "$out/faults.log"; }
 docker rm -f "$pg" "$kafka" >/dev/null 2>&1 || true
 docker run -d --name "$pg" -p 127.0.0.1:55432:5432 \
   -e POSTGRES_USER=soak -e POSTGRES_PASSWORD=soak -e POSTGRES_DB=soak "$pg_image" >/dev/null
-docker run -d --name "$kafka" -p 127.0.0.1:9092:9092 "$kafka_image" >/dev/null
+# --init reaps the broker's processes: without it a restart can leave PID 1 a
+# zombie that docker cannot stop ("is zombie and can not be killed").
+docker run -d --init --name "$kafka" -p 127.0.0.1:9092:9092 "$kafka_image" >/dev/null
 until docker exec "$pg" pg_isready -U soak >/dev/null 2>&1; do sleep 1; done
 
 (cd "$here" && go build -o "$out/soak" ./cmd/soak)
@@ -53,6 +55,24 @@ start_role() { # name, then the role and its flags
   echo $! >"$out/pid.$name"
 }
 pid() { cat "$out/pid.$1" 2>/dev/null || true; }
+
+# A fault that fails must not end the run with the roles still running: log
+# it, then make sure the container is up again.
+fault() { # container, then the docker command and its arguments
+  local c=$1
+  shift
+  if ! docker "$@" >/dev/null 2>>"$out/faults.err"; then
+    log "fault failed: docker $*; starting $c"
+  fi
+  until docker start "$c" >/dev/null 2>>"$out/faults.err"; do
+    log "docker start $c failed; retrying"
+    sleep 5
+  done
+}
+stop_roles() {
+  for r in produce verify relay-a relay-b stats; do kill -TERM "$(pid $r)" 2>/dev/null || true; done
+}
+trap 'log "exiting early; stopping roles"; stop_roles' ERR INT TERM
 start_role verify verify -counters "$out/produced.json"
 start_role stats stats
 start_role relay-a relay -holder relay-a
@@ -76,11 +96,10 @@ while :; do
     kafka_n=$((kafka_n + 1))
     if ((kafka_n % 2)); then
       log "kafka: graceful restart"
-      docker restart -t 30 "$kafka" >/dev/null
+      fault "$kafka" restart -t 30 "$kafka"
     else
       log "kafka: kill and start"
-      docker kill "$kafka" >/dev/null
-      docker start "$kafka" >/dev/null
+      fault "$kafka" kill "$kafka"
     fi
   fi
   if ((m % relay_every == relay_every / 2)); then
@@ -97,8 +116,7 @@ while :; do
   fi
   if ((m % pg_every == pg_every / 2)); then
     log "postgres: kill and start"
-    docker kill "$pg" >/dev/null
-    docker start "$pg" >/dev/null
+    fault "$pg" kill "$pg"
   fi
 done
 
@@ -117,5 +135,6 @@ kill -TERM "$(pid verify)"
 while kill -0 "$(pid verify)" 2>/dev/null; do sleep 1; done
 for r in relay-a relay-b stats; do kill -TERM "$(pid $r)" 2>/dev/null || true; done
 wait || true
+trap - ERR INT TERM
 log "done"
 docker rm -f "$pg" "$kafka" >/dev/null
