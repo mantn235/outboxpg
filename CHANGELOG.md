@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-18
+
 ### Added
 
 - `Event.Duration` is set for `EventFailed`: how long the failed publish took, including the wait for `PublishTimeout`. Before, it was zero, so a publisher that timed out looked the same as one that failed at once.
@@ -64,7 +66,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `GrantSQL` for least-privilege producer and relay roles.
 - The `enqueue()` function runs with `search_path = pg_catalog, pg_temp`, so a caller's `search_path` cannot change what it resolves.
 
-[Unreleased]: https://github.com/mantn235/outboxpg/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/mantn235/outboxpg/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/mantn235/outboxpg/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/mantn235/outboxpg/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/mantn235/outboxpg/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/mantn235/outboxpg/compare/v0.1.0...v0.1.1
