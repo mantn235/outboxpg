@@ -571,7 +571,7 @@ func (r *Relay) publishEach(leaderCtx, pubCtx context.Context, c chain, out *out
 			r.ack(leaderCtx, out, x, time.Since(start))
 			continue
 		}
-		r.fail(leaderCtx, pubCtx, out, x, err)
+		r.fail(leaderCtx, pubCtx, out, x, err, time.Since(start))
 		return
 	}
 }
@@ -589,7 +589,7 @@ func (r *Relay) ack(ctx context.Context, out *outcome, x row, d time.Duration) {
 
 // fail records the failed publish of x in out and emits EventFailed. An
 // Unavailable error makes the pass stop starting publishes.
-func (r *Relay) fail(ctx, pubCtx context.Context, out *outcome, x row, err error) {
+func (r *Relay) fail(ctx, pubCtx context.Context, out *outcome, x row, err error, d time.Duration) {
 	class, after := failureClass(pubCtx, err)
 	if class == classUnavailable {
 		out.stop.Store(true)
@@ -599,7 +599,7 @@ func (r *Relay) fail(ctx, pubCtx context.Context, out *outcome, x row, err error
 	out.mu.Unlock()
 	r.emit(ctx, Event{
 		Kind: EventFailed, MessageID: x.msg.ID, Key: x.msg.Key, Type: x.msg.Type,
-		Attempt: x.attempts + 1, Err: err,
+		Attempt: x.attempts + 1, Duration: d, Err: err,
 	})
 }
 
