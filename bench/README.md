@@ -150,6 +150,6 @@ At 64 the relay is near its bound of 64 / 14 ms = 4.5k/s: the wait for the broke
 ## Not measured yet
 
 - Cloud volumes such as RDS gp3, where commit latency is higher.
-- A replicated Kafka. The runs above use one broker, so `acks=all` waits for the leader only.
+- Throughput with a replicated Kafka. The runs above use one broker, so `acks=all` waits for the leader only. [examples/kafka](../examples/kafka/README.md) has a soak with three brokers, which measures faults, not throughput.
 - Throughput through PgBouncer. CI only checks that the tests pass behind it.
 - A soak of hours with a long transaction. The 8-hour soak in [examples/kafka](../examples/kafka/README.md) has none.

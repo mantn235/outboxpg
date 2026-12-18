@@ -26,6 +26,7 @@ Three things the tests found:
 
 ```sh
 scripts/soak.sh 8h /path/to/out        # or 30m; RATE=300 messages/s by default
+BROKERS=3 scripts/soak.sh 90m /path/to/out   # three brokers instead of one
 ```
 
 It starts PostgreSQL 18 and Kafka 4.4 in Docker (images pinned by digest), builds `cmd/soak`, and runs five processes, each writing JSON lines to `OUT/<role>.jsonl`:
@@ -37,7 +38,7 @@ It starts PostgreSQL 18 and Kafka 4.4 in Docker (images pinned by digest), build
 | `verify` | Reads the topic from the start. Per key: a number seen again is a duplicate (allowed), a number lower than the highest seen and not seen before is a reorder (a bug). On exit, every number up to the producer's last that never arrived is lost (a bug), unless its commit was ambiguous. |
 | `stats` | `Stats` and the size, dead tuples and autovacuum count of the outbox tables every 30 s; discards dead poison messages. |
 
-Faults, from `faults.log`: Kafka restarts every 20 min (graceful and killed in turn), the leading relay gets `SIGKILL` every 30 min and restarts 5 s later, PostgreSQL is killed and started every 2 h. `KAFKA_EVERY`, `RELAY_EVERY` and `PG_EVERY` change the intervals, in minutes. At the end the producer stops, the relays drain the backlog, and `verify` writes its final counts to `verify.jsonl` (`kind` `verify` with `final`, then `verify_missing`).
+Faults, from `faults.log`: Kafka restarts every 20 min (graceful and killed in turn), the leading relay gets `SIGKILL` every 30 min and restarts 5 s later, PostgreSQL is killed and started every 2 h. `KAFKA_EVERY`, `RELAY_EVERY` and `PG_EVERY` change the intervals, in minutes. With `BROKERS=3` the topic has three replicas and `min.insync.replicas=2`, and the Kafka faults differ: one broker is killed for 20 s, a different one each time, and every fourth fault kills two for 45 s, which leaves too few replicas to acknowledge a write. At the end the producer stops, the relays drain the backlog, and `verify` writes its final counts to `verify.jsonl` (`kind` `verify` with `final`, then `verify_missing`).
 
 ### Result: 8 hours, 2026-12-18
 
@@ -68,7 +69,37 @@ Where the 461 duplicates came from: 256 around the four PostgreSQL kills (64 eac
 
 An earlier run the same day stopped after 61 minutes because `soak.sh` did not survive a failed `docker restart` (fixed since). Drained by hand, it had 1,007,010 messages, 0 lost, 0 out of order, 278 duplicates.
 
-Limits of this setup: one Kafka broker, so `acks=all` means the leader only; `docker kill` ends the processes but keeps the page cache, so it is a crash of PostgreSQL or Kafka, not a power loss; one laptop for everything, so the soak measures behaviour under faults, not capacity.
+### Result: three brokers, 90 minutes, 2026-12-18
+
+The same laptop and VM, the library code of v0.4.0, 300 messages/s, `BROKERS=3 KAFKA_EVERY=4 RELAY_EVERY=12 PG_EVERY=30`.
+
+| | |
+|---|---|
+| Messages committed | 1,610,040 |
+| Lost | 0 |
+| Out of order on first delivery | 0 |
+| Duplicates | 575 (0.036 %) |
+| Poison messages | 9 sent, 9 dead and discarded, 0 delivered; nothing else went dead |
+| Failed enqueues | 630 messages, rolled back and not numbered; no ambiguous commit |
+| Commit-to-consumer latency away from a fault | median of the 30 s windows: p50 187 ms, p99 396 ms |
+| Relay memory | `runtime.MemStats.Sys` at most 32 MB |
+
+| Fault | Runs | Longest latency | Duplicates |
+|---|---|---|---|
+| One broker killed for 20 s | 17 | 8.9–22.9 s | 0 |
+| Two brokers killed for 45 s | 5 | 69.1–74.7 s, the outage included | 64 in four runs, 0 in one |
+| Leader killed | 7 | 8.3–13.1 s | 64 in one run, 0 in six |
+| PostgreSQL killed and started | 2 | 1.8–2.0 s | 105 and 150 |
+
+With one broker down the topic still accepts writes, but delivery pauses while leadership of its partitions moves. With two down nothing can be acknowledged: the backlog waits in PostgreSQL (19,005 messages in the largest sample), no message goes dead, and it drains once the brokers are back.
+
+Two stalls had no injected fault near them: at 20:43 and 21:07 UTC the longest latency reached 29 s and 18 s, with no duplicates and no change of leader. The producer, which only talks to PostgreSQL, slowed down at the same time, so it was not Kafka alone. The cause was not established.
+
+The duplicate rate is not comparable with the 8-hour run: faults came about four times as often. All three brokers share one machine, so this covers a broker that dies, not a network partition between brokers or the latency between zones.
+
+### Limits
+
+In the 8-hour run, one Kafka broker, so `acks=all` means the leader only. In both, `docker kill` ends the processes but keeps the page cache, so it is a crash of PostgreSQL or Kafka, not a power loss; one laptop for everything, so the soak measures behaviour under faults, not capacity.
 
 ## Fencing with transactions
 

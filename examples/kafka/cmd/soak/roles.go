@@ -22,9 +22,13 @@ import (
 func setup(ctx context.Context, args []string) error {
 	fs := commonFlags("setup")
 	partitions := fs.Int("partitions", 12, "topic partitions")
+	replicas := fs.Int("replicas", 1, "topic replicas; with 3 or more, min.insync.replicas is 2")
 	_ = fs.Parse(args)
 	if *partitions < 1 || *partitions > 1000 {
 		return fmt.Errorf("partitions %d out of 1..1000", *partitions)
+	}
+	if *replicas < 1 || *replicas > 9 {
+		return fmt.Errorf("replicas %d out of 1..9", *replicas)
 	}
 
 	ob, err := newOutbox()
@@ -44,14 +48,18 @@ func setup(ctx context.Context, args []string) error {
 		return err
 	}
 	defer cl.Close()
-	res, err := kadm.NewClient(cl).CreateTopic(ctx, int32(*partitions), 1, nil, topic) //nolint:gosec // checked above
+	var configs map[string]*string
+	if *replicas >= 3 {
+		configs = map[string]*string{"min.insync.replicas": new("2")}
+	}
+	res, err := kadm.NewClient(cl).CreateTopic(ctx, int32(*partitions), int16(*replicas), configs, topic) //nolint:gosec // checked above
 	if err != nil {
 		return err
 	}
 	if res.Err != nil && !errors.Is(res.Err, kerr.TopicAlreadyExists) {
 		return res.Err
 	}
-	emit("setup", map[string]any{"topic": topic, "partitions": *partitions})
+	emit("setup", map[string]any{"topic": topic, "partitions": *partitions, "replicas": *replicas})
 	return nil
 }
 
