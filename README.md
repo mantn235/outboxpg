@@ -99,6 +99,8 @@ The contract, in short:
 
 The relay never calls `Publish` concurrently for the same key.
 
+Check a publisher with [`publishertest.Run`](publishertest): it publishes to several keys at once, and, through hooks you provide, makes the destination reject a message, go silent and go down. It fails when a silent destination holds `Publish` past its context, or when an outage comes back `Permanent`. Durability and per-key routing depend on the broker; test them against the real one.
+
 ### Testing your integration
 
 Run the relay against a test database, with a publisher that records what it receives. Give each test package its own `Config.Schema`; `DROP SCHEMA <name> CASCADE` removes the outbox.
