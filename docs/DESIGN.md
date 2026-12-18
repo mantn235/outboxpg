@@ -10,6 +10,8 @@ This document explains how outboxpg delivers committed messages in per-key commi
 
 The whole design rests on one claim: **within a key, `seq` order is commit order, and the relay never publishes a row while an earlier row of its key is unpublished.**
 
+The relay hands `seq` to the publisher as `Delivery.Seq`. A row keeps its `seq` through retries, a dead hold and a requeue, so every copy of a message carries the same number, and any copy that arrives after a later message of its key carries a lower one. A consumer can therefore deduplicate a key by keeping its highest applied `seq`. The promise is narrow on purpose: monotonic within a key and a schema, for the life of the sequence. A sequence with `CACHE 1` WAL-logs 32 values ahead, so a crash moves it forward and leaves a gap; nothing short of a restore moves it back. The library does not stamp an epoch into it: PostgreSQL's timeline changes on every promotion, not only on a rewind, and a value stored in the database is restored with it, so neither tells a consumer what it needs. Operators who restore must reset consumer state.
+
 ## 2. Invariants
 
 | | Invariant | Enforced by |
@@ -204,6 +206,7 @@ Out of scope here, and needed before a migration alters a table that is in use: 
 | `TestOrderingCheckerCatchesMissingLock` | A checker that cannot fail. The same workload with the producer lock removed must report violations, and does (thousands per run). |
 | `TestOrderingIsolationLevels` | Order under READ COMMITTED, REPEATABLE READ and SERIALIZABLE. |
 | `TestStaleTermWritesAreRejected` | Writes from a fenced ex-leader. |
+| `TestRelayDeliverySeq` | A `Delivery.Seq` that changes between attempts of one message, or that does not grow with commit order within a key. |
 | `TestLeaderStopsPublishingWhenRenewStalls` | A leader cut off from the database (connections that hang, or that fail at once) that keeps publishing more than 100 ms past its local expiry, after its lease expired, or after the standby started. |
 | `TestFailoverKill9`, `TestFailoverSIGSTOP…` | Loss, reordering and the takeover gap when a leader process (a real child process) is killed or frozen. |
 | `TestLeastPrivilegeRoles` | Missing or excessive privileges in `GrantSQL`: a producer that can insert past `enqueue()`, or a role without `EXECUTE` that can call it. |

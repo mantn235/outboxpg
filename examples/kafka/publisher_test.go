@@ -45,7 +45,7 @@ func delivery(key string) outboxpg.Delivery {
 	return outboxpg.Delivery{
 		ID: uuid.NewV7(), Key: key, Type: "order.created",
 		Headers: map[string]string{"z": "2", "a": "1"}, Payload: []byte(`{"total":1}`),
-		Attempt: 1,
+		Attempt: 1, Seq: 42,
 	}
 }
 
@@ -83,7 +83,7 @@ func TestPublishWritesKeyPayloadAndHeaders(t *testing.T) {
 	for _, h := range r.Headers {
 		names = append(names, h.Key+"="+string(h.Value))
 	}
-	want := HeaderID + "=" + keyed.ID.String() + " " + HeaderType + "=order.created a=1 z=2"
+	want := HeaderID + "=" + keyed.ID.String() + " " + HeaderType + "=order.created " + HeaderSeq + "=42 a=1 z=2"
 	if g := strings.Join(names, " "); g != want {
 		t.Fatalf("headers = %q, want %q", g, want)
 	}

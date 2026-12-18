@@ -12,6 +12,18 @@ type Delivery struct {
 	Attempt int
 	// EnqueuedAt is the database time of the producing transaction.
 	EnqueuedAt time.Time
+	// Seq is the message's position in its schema's queue. Messages of one
+	// key get increasing Seq in the order their transactions committed, and a
+	// message keeps its Seq on every attempt, so a consumer can drop any
+	// message whose Seq is not above the last it applied for that key. That
+	// one number per key replaces an inbox of IDs for keyed messages.
+	//
+	// Seq comes from a PostgreSQL sequence: it has gaps, so a gap is not a
+	// lost message, and it only compares within one schema of one database.
+	// A crash or a failover moves the sequence forward, never back. A
+	// point-in-time recovery or a restore from backup can move it back; after
+	// one, reset the consumers' last Seq or they will drop new messages.
+	Seq int64
 }
 
 // Publisher sends one message to the destination.
@@ -26,7 +38,8 @@ type Delivery struct {
 //     shutdown after RelayConfig.ShutdownGrace, and when it loses the lease.
 //  4. Route by Delivery.Key so the destination keeps per-key order, for
 //     example by using it as the Kafka record key.
-//  5. Send Delivery.ID along, as a header, so consumers can deduplicate.
+//  5. Send Delivery.ID along, as a header, so consumers can deduplicate,
+//     and Delivery.Seq, so they can do it per key.
 //
 // Classify failures with Permanent, RetryAfter and Unavailable. Any other
 // error is retried with backoff and counts as an attempt. A panic counts as a
