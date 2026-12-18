@@ -61,7 +61,7 @@ The function stays. See [bench/README.md](../bench/README.md).
 | `messages` | One row per pending or dead message. Only a primary key, so retry updates can be HOT. `fillfactor=90`; autovacuum thresholds are absolute (1,000 rows), not a fraction of a table that is usually near-empty. |
 | `holds` | One row per key blocked by a dead message: `(key, head_seq)`. It is written **in the same statement** that marks the row dead, so a dead keyed row never exists without its hold. |
 | `delays` | One row per key whose head waits for a retry: `(key, until)`. It is written in the same statement as the retry. Expired rows are removed by the delete that follows each pass. |
-| `leader` | UNLOGGED, one row: holder, term, expiry. A crash or failover empties it, which only forces an election. |
+| `leader` | UNLOGGED, one row: holder, term, expiry. A crash or failover empties it, which only forces an election. A hot standby cannot read UNLOGGED tables, so `Stats`, which reads the lease, must run on the primary (seen on PostgreSQL 18.7, 2026-12-18). |
 | `schema_version` | Applied versions. The relay refuses to run on a version it does not know. |
 
 Delivered rows are **deleted**, never marked. Marking would leave the table growing and turn every read into a scan past history.
@@ -76,7 +76,7 @@ Delivered rows are **deleted**, never marked. Marking would leave the table grow
 
 **Why rows are read from the head and not from a cursor.** A cursor (`seq > last_seen`) skips rows whose transaction committed after a higher `seq` was read: lost messages. A safe frontier can be computed from `pg_snapshot_xmin`, and it was measured. It does not stop being blocked while any writer is open. The head read is simpler, and its cost stays small (§8).
 
-**Why not `SKIP LOCKED`.** Order: with `SKIP LOCKED` any worker can take any row, so per-key order needs another mechanism anyway. One leader makes order trivial and leaves the throughput bound with the broker, where it is anyway.
+**Why not `SKIP LOCKED`.** Order: with `SKIP LOCKED` any worker can take any row, so per-key order needs another mechanism anyway. One leader makes order trivial and leaves the throughput bound with the broker, where it is anyway. Libraries that let every instance take rows still give order only by serialising an ordering unit: a topic in hatchet-dev/pgoutbox (a row lock on the topic held through the publish) and in gruelbox/transaction-outbox (`ordered` topics are processed single-threaded), a consumer group in Watermill's SQL subscriber. outboxpg's unit is the key, with up to `MaxInFlightKeys` keys at once in one leader (surveyed on 2026-12-18). Past one leader, shard by schema (README, Performance).
 
 **Why delayed keys are excluded and not just blocked.** An earlier version blocked them in `plan` only. A key with more pending rows than `ReadWindow`, whose head was waiting for a retry, then filled every window, and all other keys starved until the retry. `TestRelayDelayedKeyDoesNotStarveOthers` reproduced that before the `delays` table fixed it.
 

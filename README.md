@@ -139,7 +139,7 @@ Use the aggregate id. `Enqueue` takes a transaction-scoped advisory lock per dis
 
 | Need | Call |
 |---|---|
-| Monitoring | `ob.Stats(ctx, pool)`: pending, dead, held keys, oldest due message age (delivery lag), leader, term, `n_dead_tup`, oldest open transaction. Poll every 15–60 s. |
+| Monitoring | `ob.Stats(ctx, pool)`: pending, dead, held keys, oldest due message age (delivery lag), leader, term, `n_dead_tup`, oldest open transaction. Poll every 15–60 s, on the primary: on a hot standby `Stats` fails with `cannot access temporary or unlogged relations during recovery`, because the lease table is UNLOGGED. |
 | Alert on | `HeldKeys > 0` (a key is blocked by a dead message); `OldestDue` above your SLO; `OldestTransaction` of minutes, or a `SlotXminAge` that keeps growing (both slow the relay's reads). Profiles: the relay's goroutines carry the pprof label `outboxpg=relay`. |
 | Inspect dead messages | `ob.ListDead(ctx, pool, limit)`, including how many messages wait behind each. |
 | Deliver again, in order | `ob.Requeue(ctx, pool, key, id)` |
@@ -165,6 +165,8 @@ Measured on 2026-12-17 on a laptop (Apple M4, 10 cores; PostgreSQL 18.7, `fsync=
 | Head read with 200k dead tuples held by a long transaction | about 8–10 ms per read, against 0.1 ms after vacuum. Delivery slows down; it does not stop. |
 
 Throughput per key is bounded by 1 / broker ack latency, because each message waits for the previous one of its key. That is the price of per-key order. Pipelining several messages of one key per round trip is not offered: it would need a publisher contract for partial acknowledgement, and no measurement has shown the need yet.
+
+**More than one leader's worth.** One leader per schema is the design: it keeps per-key order without coordination ([DESIGN §5](docs/DESIGN.md#5-leadership)). When one leader is not enough, shard by schema: give each shard its own `Config.Schema`, `Migrate` each, run one relay per schema, and have producers pick the schema by a stable hash of the key. Order holds within a key as long as the key always maps to the same schema; moving keys between shards needs the old shard drained first. Each schema has its own lease, `Stats` and dead messages, so monitor each. This has not been measured.
 
 ## Limitations
 
