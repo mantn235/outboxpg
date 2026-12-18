@@ -148,19 +148,48 @@ jobs:
       - name: test through PgBouncer
         run: go test -race -count=1 -shuffle=on ./...
 
+  # The Kafka example is its own module, so the jobs above do not see it. Its
+  # tests use an in-process Kafka (kfake) and need no services.
+  example-kafka:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: examples/kafka
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+          check-latest: true
+          cache-dependency-path: examples/kafka/go.sum
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.16.0
+          working-directory: examples/kafka
+      - name: go mod tidy is clean
+        run: go mod tidy -diff
+      - name: test
+        run: go test -race -count=1 -shuffle=on ./...
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
   # tests is the one check a branch ruleset requires for the test matrix.
   # The matrix job names carry PostgreSQL image digests, which change on
   # every image update; this job's name does not.
   tests:
     if: always()
-    needs: [test, test-pgbouncer]
+    needs: [test, test-pgbouncer, example-kafka]
     runs-on: ubuntu-24.04
     steps:
       - name: every matrix job passed
         env:
           RESULT: ${{ needs.test.result }}
           PGBOUNCER: ${{ needs.test-pgbouncer.result }}
+          KAFKA: ${{ needs.example-kafka.result }}
         run: |
-          echo "test matrix: $RESULT, through PgBouncer: $PGBOUNCER"
+          echo "test matrix: $RESULT, through PgBouncer: $PGBOUNCER, Kafka example: $KAFKA"
           test "$RESULT" = success
           test "$PGBOUNCER" = success
+          test "$KAFKA" = success

@@ -89,7 +89,7 @@ publisher := outboxpg.PublisherFunc(func(ctx context.Context, d outboxpg.Deliver
 })
 ```
 
-Return `Permanent` only for a fault of that one message. An error every message would get, such as failed authentication or an unknown endpoint, is an outage: return `Unavailable`, or every message becomes dead. A complete HTTP webhook publisher is in [example_test.go](example_test.go) (`ExamplePublisherFunc_webhook`).
+Return `Permanent` only for a fault of that one message. An error every message would get, such as failed authentication or an unknown endpoint, is an outage: return `Unavailable`, or every message becomes dead. A complete HTTP webhook publisher is in [example_test.go](example_test.go) (`ExamplePublisherFunc_webhook`), and a Kafka publisher with franz-go, with a soak test against a real Kafka, in [examples/kafka](examples/kafka).
 
 The contract, in short:
 1. Return nil only after the broker has **durably** accepted the message, for example Kafka `acks=all`.
