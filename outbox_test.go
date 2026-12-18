@@ -163,6 +163,42 @@ const maxReadBuffers = 2000
 // TestInstallPathsMatch checks that the three ways to install the schema
 // build the same catalog: Migrate, SchemaSQL, and MigrationSQL applied one
 // version at a time, as a migration tool would.
+func TestStatsCountsPreparedTransactions(t *testing.T) {
+	var limit int
+	if err := testPool.QueryRow(t.Context(), "SELECT current_setting('max_prepared_transactions')::int").Scan(&limit); err != nil {
+		t.Fatal(err)
+	}
+	if limit == 0 {
+		t.Skip("max_prepared_transactions = 0: two-phase commit is off on this server")
+	}
+	o := newOutbox(t, Config{})
+	gid := "outboxpg-test-" + o.schema
+	conn, err := testPool.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	for _, q := range []string{"BEGIN", "SELECT pg_current_xact_id()", "PREPARE TRANSACTION '" + gid + "'"} {
+		if _, err = conn.Exec(t.Context(), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		if _, rerr := testPool.Exec(context.Background(), "ROLLBACK PREPARED '"+gid+"'"); rerr != nil {
+			t.Error(rerr)
+		}
+	})
+	const age = 300 * time.Millisecond
+	time.Sleep(age)
+	st, err := o.Stats(t.Context(), testPool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.OldestTransaction < age {
+		t.Fatalf("OldestTransaction = %v with a transaction prepared %v ago", st.OldestTransaction, age)
+	}
+}
+
 func TestInstallPathsMatch(t *testing.T) {
 	pool := needDB(t)
 	migrated := newOutbox(t, Config{})

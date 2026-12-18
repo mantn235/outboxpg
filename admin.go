@@ -168,8 +168,10 @@ type Stats struct {
 	// DeadTuples is n_dead_tup of the messages table.
 	DeadTuples int64
 	// OldestTransaction is the age of the oldest open transaction that holds
-	// back vacuum, as far as this role can see in pg_stat_activity. Long ones
-	// make the relay's reads slower.
+	// back vacuum, as far as this role can see in pg_stat_activity, or of the
+	// oldest prepared transaction (two-phase commit), counted from PREPARE.
+	// A prepared transaction has no session, and holds back vacuum until it is
+	// committed or rolled back. Long ones make the relay's reads slower.
 	OldestTransaction time.Duration
 }
 

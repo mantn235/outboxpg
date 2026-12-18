@@ -202,9 +202,11 @@ const sqlStats = `SELECT
   (SELECT term FROM __S__.leader WHERE name = 'relay'),
   (SELECT coalesce(n_dead_tup, 0) FROM pg_catalog.pg_stat_user_tables
     WHERE relid = '__S__.messages'::regclass),
-  (SELECT coalesce(extract(epoch FROM now() - min(xact_start))::float8, 0)
-     FROM pg_catalog.pg_stat_activity
-    WHERE backend_xmin IS NOT NULL AND pid <> pg_catalog.pg_backend_pid())`
+  (SELECT coalesce(extract(epoch FROM now() - min(t))::float8, 0) FROM (
+     SELECT xact_start FROM pg_catalog.pg_stat_activity
+      WHERE backend_xmin IS NOT NULL AND pid <> pg_catalog.pg_backend_pid()
+     UNION ALL
+     SELECT prepared FROM pg_catalog.pg_prepared_xacts) AS x(t))`
 
 // buildQueries renders every statement for one schema.
 func buildQueries(render func(string) string) queries {

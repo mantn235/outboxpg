@@ -82,6 +82,15 @@ jobs:
         with:
           go-version: ${{ matrix.go }}
           check-latest: true
+      # Service containers take no server arguments; TestStatsCountsPreparedTransactions
+      # needs two-phase commit, which is off by default.
+      - name: enable prepared transactions
+        env:
+          CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker exec "$CONTAINER" psql -U outboxpg -d outboxpg_test -c "ALTER SYSTEM SET max_prepared_transactions = 8"
+          docker restart "$CONTAINER"
+          until docker exec "$CONTAINER" pg_isready -U outboxpg; do sleep 1; done
       - name: test
         run: go test -race -count=1 -shuffle=on -coverprofile=coverage.txt ./...
       - name: fuzz (short)
