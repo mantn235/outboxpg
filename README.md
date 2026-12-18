@@ -140,7 +140,7 @@ Use the aggregate id. `Enqueue` takes a transaction-scoped advisory lock per dis
 | Need | Call |
 |---|---|
 | Monitoring | `ob.Stats(ctx, pool)`: pending, dead, held keys, oldest due message age (delivery lag), leader, term, `n_dead_tup`, oldest open transaction. Poll every 15–60 s. |
-| Alert on | `HeldKeys > 0` (a key is blocked by a dead message); `OldestDue` above your SLO; `OldestTransaction` of minutes (it slows the relay's reads). |
+| Alert on | `HeldKeys > 0` (a key is blocked by a dead message); `OldestDue` above your SLO; `OldestTransaction` of minutes, or a `SlotXminAge` that keeps growing (both slow the relay's reads). Profiles: the relay's goroutines carry the pprof label `outboxpg=relay`. |
 | Inspect dead messages | `ob.ListDead(ctx, pool, limit)`, including how many messages wait behind each. |
 | Deliver again, in order | `ob.Requeue(ctx, pool, key, id)` |
 | Drop for good | `ob.Discard(ctx, pool, key, id)`: the only way a message leaves without being published. |

@@ -199,6 +199,38 @@ func TestStatsCountsPreparedTransactions(t *testing.T) {
 	}
 }
 
+// TestStatsReportsSlotXmin needs a replication slot that holds an xmin,
+// which only a standby with hot_standby_feedback creates:
+// bench/experiments/slot_xmin.sh sets one up and runs this test. Elsewhere
+// it checks only that SlotXminAge is zero when no slot holds one.
+func TestStatsReportsSlotXmin(t *testing.T) {
+	o := newOutbox(t, Config{})
+	var want int64
+	if err := testPool.QueryRow(t.Context(), `SELECT coalesce(max(age(xmin)), 0) FROM pg_replication_slots WHERE xmin IS NOT NULL`).Scan(&want); err != nil {
+		t.Fatal(err)
+	}
+	// Burn transaction ids so the age is clearly above zero.
+	for range 5 {
+		if _, err := testPool.Exec(t.Context(), "SELECT pg_current_xact_id()"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := o.Stats(t.Context(), testPool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch {
+	case want == 0 && st.SlotXminAge != 0:
+		t.Fatalf("SlotXminAge = %d with no slot holding an xmin", st.SlotXminAge)
+	case want == 0:
+		t.Log("no replication slot holds an xmin; run bench/experiments/slot_xmin.sh to test one")
+	case st.SlotXminAge < want:
+		t.Fatalf("SlotXminAge = %d, want at least %d", st.SlotXminAge, want)
+	default:
+		t.Logf("SlotXminAge = %d", st.SlotXminAge)
+	}
+}
+
 func TestInstallPathsMatch(t *testing.T) {
 	pool := needDB(t)
 	migrated := newOutbox(t, Config{})

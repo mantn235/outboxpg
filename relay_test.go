@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"runtime/pprof"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -188,6 +189,25 @@ func TestRelayEventsCarryFailureClass(t *testing.T) {
 	}
 	if g := dead["p"]; g != FailurePermanent {
 		t.Errorf("EventDead: Class = %v, want %v", g, FailurePermanent)
+	}
+}
+
+// TestRelayCarriesPprofLabels checks that publishes run under the relay's
+// pprof labels, so profiles can tell the relay apart from the application.
+func TestRelayCarriesPprofLabels(t *testing.T) {
+	o := newOutbox(t, Config{})
+	enqueue(t, o, msg("a", "1"))
+	var got atomic.Value
+	rec := newRecorder(t, func(ctx context.Context, _ Delivery) error {
+		role, _ := pprof.Label(ctx, "outboxpg")
+		schema, _ := pprof.Label(ctx, "outboxpg_schema")
+		got.CompareAndSwap(nil, role+" "+schema)
+		return nil
+	})
+	runRelay(t, newRelay(t, o, rec, fastRelay(nil)))
+	waitFor(t, 15*time.Second, "delivery", func() bool { return rec.n() == 1 })
+	if g, want := got.Load(), "relay "+o.schema; g != want {
+		t.Fatalf("labels = %q, want %q", g, want)
 	}
 }
 
