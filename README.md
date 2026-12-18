@@ -203,7 +203,7 @@ Notes on running it (`Wake`, isolation levels) are under [Operations](#operation
 
 **What has not been verified.**
 
-- **Verified only on one machine.** An 8-hour soak with Kafka 4.4 and PostgreSQL 18, killing the leader, Kafka and PostgreSQL in turn, lost and reordered nothing in 8.5 million messages, with 461 duplicates ([result](examples/kafka/README.md#the-soak-test)). It used a single Kafka broker on a laptop. Replicated Kafka, managed PostgreSQL and cloud volumes have not been tested.
+- **Verified only on one machine.** An 8-hour soak with Kafka 4.4 and PostgreSQL 18, killing the leader, Kafka and PostgreSQL in turn, lost and reordered nothing in 8.5 million messages, with 461 duplicates ([result](examples/kafka/README.md#the-soak-test)). That run used a single Kafka broker; a 90-minute one with three brokers, killing one or two at a time, lost and reordered nothing in 1.6 million messages, with 575 duplicates. Both ran on one laptop. A network partition between brokers, managed PostgreSQL and cloud volumes have not been tested.
 
 ## Compatibility
 
