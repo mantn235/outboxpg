@@ -99,17 +99,68 @@ jobs:
       - name: benchmarks compile and run once
         run: go test -run '^$' -bench . -benchtime 1x .
 
+  # The integration tests through PgBouncer in transaction mode, on one
+  # PostgreSQL major. pgx runs in cache_describe mode, as README recommends
+  # behind such a pooler; the role tests skip (OUTBOXPG_TEST_POOLER).
+  test-pgbouncer:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:18-alpine@sha256:5a7b763f3942d5a6fb42d1d966db8b86de69dfb6ebe7a95670231bc110622a9d
+        env:
+          POSTGRES_USER: outboxpg
+          POSTGRES_PASSWORD: outboxpg
+          POSTGRES_DB: outboxpg_test
+        options: >-
+          --health-cmd "pg_isready -U outboxpg"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+      pgbouncer:
+        image: edoburu/pgbouncer:v1.26.2-p0@sha256:001ba8507c02529935f25116d7ca678b95a1112c7b1d8b682f6d986b8c76f28c
+        env:
+          DATABASE_URL: postgres://outboxpg:outboxpg@postgres:5432/outboxpg_test
+          POOL_MODE: transaction
+          AUTH_TYPE: scram-sha-256
+          MAX_CLIENT_CONN: "500"
+          DEFAULT_POOL_SIZE: "40"
+        ports: ["6432:5432"]
+    env:
+      OUTBOXPG_TEST_DSN: postgres://outboxpg:outboxpg@localhost:6432/outboxpg_test?sslmode=disable&default_query_exec_mode=cache_describe
+      OUTBOXPG_TEST_REQUIRE_DB: "1"
+      OUTBOXPG_TEST_POOLER: transaction
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.x"
+          check-latest: true
+      - name: enable prepared transactions
+        env:
+          CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker exec "$CONTAINER" psql -U outboxpg -d outboxpg_test -c "ALTER SYSTEM SET max_prepared_transactions = 8"
+          docker restart "$CONTAINER"
+          until docker exec "$CONTAINER" pg_isready -U outboxpg; do sleep 1; done
+          until (echo > /dev/tcp/127.0.0.1/6432) 2>/dev/null; do sleep 1; done
+      - name: test through PgBouncer
+        run: go test -race -count=1 -shuffle=on ./...
+
   # tests is the one check a branch ruleset requires for the test matrix.
   # The matrix job names carry PostgreSQL image digests, which change on
   # every image update; this job's name does not.
   tests:
     if: always()
-    needs: [test]
+    needs: [test, test-pgbouncer]
     runs-on: ubuntu-24.04
     steps:
       - name: every matrix job passed
         env:
           RESULT: ${{ needs.test.result }}
+          PGBOUNCER: ${{ needs.test-pgbouncer.result }}
         run: |
-          echo "test matrix: $RESULT"
+          echo "test matrix: $RESULT, through PgBouncer: $PGBOUNCER"
           test "$RESULT" = success
+          test "$PGBOUNCER" = success
