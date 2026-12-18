@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-18
+
 ### Changed
 
 - Documented that `Migrate` does not check that the schema owner is not a superuser, and does not revoke column-level `INSERT` grants on `messages` or grants made after it ran, with a query that lists every role that can insert directly.
@@ -49,7 +51,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `GrantSQL` for least-privilege producer and relay roles.
 - The `enqueue()` function runs with `search_path = pg_catalog, pg_temp`, so a caller's `search_path` cannot change what it resolves.
 
-[Unreleased]: https://github.com/mantn235/outboxpg/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/mantn235/outboxpg/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/mantn235/outboxpg/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/mantn235/outboxpg/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/mantn235/outboxpg/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/mantn235/outboxpg/releases/tag/v0.1.0
