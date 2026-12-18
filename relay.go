@@ -386,27 +386,35 @@ func (r *Relay) recordCtx(ctx context.Context) (context.Context, context.CancelF
 
 // renewLoop renews the lease every LeaseRenew. The lease counts as lost when
 // the database says so, or when no renewal has succeeded for LeaseTTL minus
-// one renew interval (a margin for clock-rate differences). Each renewal also
+// one renew interval (a margin for clock-rate differences). A timer ends the
+// term at that local expiry, and each renewal is cut off there too, so the
+// margin holds whether renewals hang or fail at once. Each renewal also
 // re-checks the schema version; a version this build cannot run on ends the
 // term with errSchemaChanged.
 func (r *Relay) renewLoop(ctx context.Context, lose context.CancelCauseFunc, term int64) {
 	validUntil := time.Now().Add(r.cfg.LeaseTTL - r.cfg.LeaseRenew)
+	expiry := time.NewTimer(time.Until(validUntil))
+	defer expiry.Stop()
 	t := time.NewTicker(r.cfg.LeaseRenew)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-expiry.C:
+			lose(errLeaseLost)
+			return
 		case <-t.C:
 		}
 		sent := time.Now()
-		rctx, cancel := context.WithTimeout(ctx, r.cfg.LeaseRenew)
+		rctx, cancel := context.WithDeadline(ctx, earliest(sent.Add(r.cfg.LeaseRenew), validUntil))
 		var st schemaState
 		err := r.db.QueryRow(rctx, r.o.q.renew, r.cfg.Holder, term, r.cfg.LeaseTTL.Microseconds()).Scan(&st.version, &st.minReader)
 		cancel()
 		switch {
 		case err == nil:
 			validUntil = sent.Add(r.cfg.LeaseTTL - r.cfg.LeaseRenew)
+			expiry.Reset(time.Until(validUntil))
 			if cerr := compatible(st, schemaVersion); cerr != nil {
 				lose(fmt.Errorf("%w: %w", errSchemaChanged, cerr))
 				return
@@ -419,12 +427,20 @@ func (r *Relay) renewLoop(ctx context.Context, lose context.CancelCauseFunc, ter
 				return
 			}
 			r.emit(ctx, Event{Kind: EventError, Err: fmt.Errorf("outboxpg: renew lease: %w", err)})
-			if time.Now().After(validUntil) {
+			if !time.Now().Before(validUntil) {
 				lose(errLeaseLost)
 				return
 			}
 		}
 	}
+}
+
+// earliest returns the earlier of a and b.
+func earliest(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
 }
 
 // passResult tells the run loop how a pass went: how many rows it read,
