@@ -207,6 +207,7 @@ Out of scope here, and needed before a migration alters a table that is in use: 
 | `TestLeaderStopsPublishingWhenRenewStalls` | A leader cut off from the database (connections that hang, or that fail at once) that keeps publishing more than 100 ms past its local expiry, after its lease expired, or after the standby started. |
 | `TestFailoverKill9`, `TestFailoverSIGSTOP…` | Loss, reordering and the takeover gap when a leader process (a real child process) is killed or frozen. |
 | `TestLeastPrivilegeRoles` | Missing or excessive privileges in `GrantSQL`: a producer that can insert past `enqueue()`, or a role without `EXECUTE` that can call it. |
+| `TestCheckPrivileges` | A rule of SECURITY.md broken without a report: each of a column grant, a table grant, a grant to `PUBLIC`, `EXECUTE` for `PUBLIC` and membership in the owner must produce its finding, and the clean setup none. |
 | `TestUpgradeRevokesDirectInsert` | A version 1 grant of `INSERT` that survives the upgrade. |
 | `TestEnqueueSameKeyAcrossLockClasses` | Producers with different `LockClass` that do not serialise a key. |
 | `TestRelayDeadHoldsKeyOthersFlow`, `…MaxAttemptsThenDiscard` | Holds, `Requeue` order, `Discard`. |
@@ -214,6 +215,10 @@ Out of scope here, and needed before a migration alters a table that is in use: 
 | `TestRelayShutdownGrace…` | Lost acknowledgements on shutdown; attempts counted for aborted publishes. |
 | `TestRelayDelayedKeyDoesNotStarveOthers` | Head-of-line blocking across keys. |
 | `TestEnqueueSerializesSameKey`, `…NoDeadlockAcrossKeyOrders` | I1, and lock-order deadlocks. |
+| `TestRelayEventsCarryFailureClass`, `TestRelayCarriesPprofLabels` | Observers that cannot tell failure classes apart; profiles that cannot separate the relay. |
+| `TestStatsReportsSlotXmin` | A slot that keeps a gone standby's xmin, invisible to `Stats` ([slot_xmin.sh](../bench/experiments/slot_xmin.sh) sets one up). |
+| `TestReleasedMigrationsUnchanged` | An edit of a released migration that leaves the catalog the same. |
+| `publishertest` | A publisher that a silent destination holds past its context, or that marks an outage `Permanent` (its own tests run two such publishers and must fail). |
 | Unit and fuzz tests | IDs (RFC 9562 vector), validation, `plan`, breaker states, text truncation. |
 
 The recorder publisher also asserts, in every relay test, that a key is never published concurrently. All tests run with `-race`.
