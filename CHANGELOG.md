@@ -4,6 +4,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- `Event.Class` says how the relay treated the failure of an `EventFailed` or `EventDead`: `FailureTransient`, `FailurePermanent`, `FailureRetryAfter`, `FailureUnavailable`, or `FailureAborted` when the relay cancelled the publish itself. `FailureClass.String` gives a stable metric label, so observers no longer classify errors again.
+- `ClassOf(err)` returns the class that `Permanent`, `RetryAfter` or `Unavailable` gave to an error, so a publisher's tests can check its classification.
+
 ### Fixed
 
 - A leader cut off from the database could keep publishing up to one `LeaseRenew` past its local expiry (`LeaseTTL − LeaseRenew` after the last good renewal), because it checked only when a renewal returned, on renew ticks. With the defaults the local expiry falls between ticks, so 2 of the 3 s safety margin were lost. A timer now ends the term at the local expiry, and a renewal never runs past it. The leader still stopped before the database expired the lease.

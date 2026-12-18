@@ -30,23 +30,55 @@ var (
 	ErrRelayRunning = errors.New("outboxpg: relay is already running")
 )
 
-// errClass is how the relay treats a publish error: whether it counts an
-// attempt, delays the key, opens the breaker or writes nothing.
-type errClass uint8
+// FailureClass is how the relay treated a failed publish: whether it counted
+// an attempt, delayed the key, opened the breaker or wrote nothing. Publishers
+// choose it with Permanent, RetryAfter and Unavailable; ClassOf reads it back.
+type FailureClass uint8
 
+// Failure classes. New classes may be added in minor releases; observers must
+// treat classes they do not know like FailureTransient.
 const (
-	classTransient   errClass = iota // counts an attempt, backs off
-	classPermanent                   // counts an attempt, dead now
-	classRetryAfter                  // no attempt, delay
-	classUnavailable                 // no attempt, opens the breaker
-	classAborted                     // relay is stopping or lost the lease: write nothing
+	FailureTransient   FailureClass = iota + 1 // a plain error: counts an attempt, backs off
+	FailurePermanent                           // Permanent: counts an attempt, dead now
+	FailureRetryAfter                          // RetryAfter: no attempt, the key waits
+	FailureUnavailable                         // Unavailable: no attempt, opens the breaker
+	FailureAborted                             // the relay cancelled the publish on shutdown or lease loss: nothing written
 )
+
+// String returns a stable, lowercase name, suitable as a metric label.
+func (c FailureClass) String() string {
+	switch c {
+	case FailureTransient:
+		return "transient"
+	case FailurePermanent:
+		return "permanent"
+	case FailureRetryAfter:
+		return "retry_after"
+	case FailureUnavailable:
+		return "unavailable"
+	case FailureAborted:
+		return "aborted"
+	}
+	return "unknown"
+}
+
+// ClassOf returns the class that Permanent, RetryAfter or Unavailable gave to
+// err, anywhere in its chain, FailureTransient for any other error, and zero
+// for nil. It lets a publisher's tests check how it classifies errors.
+// FailureAborted is decided by the relay, never by the error.
+func ClassOf(err error) FailureClass {
+	if err == nil {
+		return 0
+	}
+	c, _ := classify(err)
+	return c
+}
 
 // classifiedError carries the class that Permanent, RetryAfter or Unavailable
 // gave to an error, and keeps the error for errors.Is and errors.As.
 type classifiedError struct {
 	err   error
-	class errClass
+	class FailureClass
 	after time.Duration
 }
 
@@ -60,7 +92,7 @@ func Permanent(err error) error {
 	if err == nil {
 		return nil
 	}
-	return &classifiedError{err: err, class: classPermanent}
+	return &classifiedError{err: err, class: FailurePermanent}
 }
 
 // RetryAfter asks for the message to be retried no sooner than d, without
@@ -70,7 +102,7 @@ func RetryAfter(err error, d time.Duration) error {
 	if err == nil {
 		return nil
 	}
-	return &classifiedError{err: err, class: classRetryAfter, after: max(d, 0)}
+	return &classifiedError{err: err, class: FailureRetryAfter, after: max(d, 0)}
 }
 
 // Unavailable marks err as an outage of the destination, not a fault of the
@@ -80,16 +112,16 @@ func Unavailable(err error) error {
 	if err == nil {
 		return nil
 	}
-	return &classifiedError{err: err, class: classUnavailable}
+	return &classifiedError{err: err, class: FailureUnavailable}
 }
 
 // classify returns the class of err and, for RetryAfter, the delay. An error
 // that no constructor marked is transient.
-func classify(err error) (errClass, time.Duration) {
+func classify(err error) (FailureClass, time.Duration) {
 	if ce, ok := errors.AsType[*classifiedError](err); ok {
 		return ce.class, ce.after
 	}
-	return classTransient, 0
+	return FailureTransient, 0
 }
 
 // missingCodes are the SQLSTATEs invalid_schema_name, undefined_table and

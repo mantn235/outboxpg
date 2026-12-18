@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -134,6 +135,59 @@ func TestRelayFailedEventCarriesDuration(t *testing.T) {
 	waitFor(t, 15*time.Second, "delivery", func() bool { return rec.n() == 1 })
 	if d := time.Duration(failed.Load()); d < slow {
 		t.Fatalf("EventFailed.Duration = %v, want at least %v", d, slow)
+	}
+}
+
+// TestRelayEventsCarryFailureClass checks that EventFailed and EventDead say
+// how the relay treated each failure, so an observer can label metrics by it
+// without classifying errors again.
+func TestRelayEventsCarryFailureClass(t *testing.T) {
+	o := newOutbox(t, Config{})
+	enqueue(t, o, msg("t", "transient"), msg("r", "retry"), msg("p", "permanent"))
+	var mu sync.Mutex
+	failed := map[string]FailureClass{}
+	dead := map[string]FailureClass{}
+	obs := ObserverFunc(func(_ context.Context, e Event) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch e.Kind {
+		case EventFailed:
+			if _, ok := failed[e.Key]; !ok {
+				failed[e.Key] = e.Class
+			}
+		case EventDead:
+			dead[e.Key] = e.Class
+		}
+	})
+	var tried sync.Map
+	rec := newRecorder(t, func(_ context.Context, d Delivery) error {
+		_, again := tried.LoadOrStore(d.Key, true)
+		switch {
+		case d.Key == "p":
+			return Permanent(errors.New("rejected"))
+		case again:
+			return nil
+		case d.Key == "r":
+			return RetryAfter(errors.New("throttled"), 10*time.Millisecond)
+		}
+		return errors.New("blip")
+	})
+	runRelay(t, newRelay(t, o, rec, fastRelay(obs)))
+	waitFor(t, 15*time.Second, "outcomes", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return rec.n() == 2 && len(dead) == 1
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	want := map[string]FailureClass{"t": FailureTransient, "r": FailureRetryAfter, "p": FailurePermanent}
+	for k, w := range want {
+		if g := failed[k]; g != w {
+			t.Errorf("EventFailed for key %q: Class = %v, want %v", k, g, w)
+		}
+	}
+	if g := dead["p"]; g != FailurePermanent {
+		t.Errorf("EventDead: Class = %v, want %v", g, FailurePermanent)
 	}
 }
 

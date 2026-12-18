@@ -454,7 +454,7 @@ type passResult struct {
 // failure is one row whose publish failed, with the class of its error.
 type failure struct {
 	r     row
-	class errClass
+	class FailureClass
 	after time.Duration
 	err   error
 }
@@ -607,7 +607,7 @@ func (r *Relay) ack(ctx context.Context, out *outcome, x row, d time.Duration) {
 // Unavailable error makes the pass stop starting publishes.
 func (r *Relay) fail(ctx, pubCtx context.Context, out *outcome, x row, err error, d time.Duration) {
 	class, after := failureClass(pubCtx, err)
-	if class == classUnavailable {
+	if class == FailureUnavailable {
 		out.stop.Store(true)
 	}
 	out.mu.Lock()
@@ -615,17 +615,17 @@ func (r *Relay) fail(ctx, pubCtx context.Context, out *outcome, x row, err error
 	out.mu.Unlock()
 	r.emit(ctx, Event{
 		Kind: EventFailed, MessageID: x.msg.ID, Key: x.msg.Key, Type: x.msg.Type,
-		Attempt: x.attempts + 1, Duration: d, Err: err,
+		Attempt: x.attempts + 1, Duration: d, Class: class, Err: err,
 	})
 }
 
 // failureClass classifies a publish error. If pubCtx is done, the relay
 // cancelled the publish itself, because the shutdown grace expired or the
-// lease was lost. Its outcome is then unknown, so it is classAborted: nothing
+// lease was lost. Its outcome is then unknown, so it is FailureAborted: nothing
 // is written, and the next leader publishes it again.
-func failureClass(pubCtx context.Context, err error) (errClass, time.Duration) {
+func failureClass(pubCtx context.Context, err error) (FailureClass, time.Duration) {
 	if pubCtx.Err() != nil {
-		return classAborted, 0
+		return FailureAborted, 0
 	}
 	return classify(err)
 }
@@ -653,11 +653,11 @@ func (r *Relay) recordFailures(wctx, ctx context.Context, term int64, fs []failu
 		text := r.errorText(f.err)
 		attempt := f.r.attempts + 1
 		switch {
-		case f.class == classAborted, f.class == classUnavailable:
-		case f.class == classTransient && outage:
-		case f.class == classRetryAfter:
+		case f.class == FailureAborted, f.class == FailureUnavailable:
+		case f.class == FailureTransient && outage:
+		case f.class == FailureRetryAfter:
 			batch.Queue(r.o.q.delay, f.r.seq, f.after.Microseconds(), text, r.cfg.Holder, term)
-		case f.class == classPermanent || attempt >= r.cfg.MaxAttempts:
+		case f.class == FailurePermanent || attempt >= r.cfg.MaxAttempts:
 			batch.Queue(r.o.q.dead, f.r.seq, text, r.cfg.Holder, term)
 			deadRows = append(deadRows, f)
 		default:
@@ -675,7 +675,7 @@ func (r *Relay) recordFailures(wctx, ctx context.Context, term int64, fs []failu
 	for _, f := range deadRows {
 		r.emit(ctx, Event{
 			Kind: EventDead, MessageID: f.r.msg.ID, Key: f.r.msg.Key, Type: f.r.msg.Type,
-			Attempt: f.r.attempts + 1, Err: f.err,
+			Attempt: f.r.attempts + 1, Class: f.class, Err: f.err,
 		})
 	}
 }
