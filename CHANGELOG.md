@@ -11,6 +11,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Fixed
 
 - The relay's read sorted the whole backlog when `holds` and `delays` had never been analyzed, which autovacuum may never do because they change only on failures: 98–117 ms instead of 1.1–1.3 ms per read with 200k messages waiting. `Migrate` now analyzes the outbox tables when one of them has no statistics, as after a fresh install or a restore, and `SchemaSQL` ends with the same `ANALYZE`.
+- `Stats.OldestTransaction` counts prepared transactions (`pg_prepared_xacts`), from `PREPARE TRANSACTION`. A forgotten one holds back vacuum and slows the relay's reads with no session in `pg_stat_activity`, so it reported 0.
 
 ## [0.2.1] - 2026-12-18
 
