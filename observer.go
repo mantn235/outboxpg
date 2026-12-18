@@ -62,8 +62,9 @@ type Event struct {
 	// Term is the lease term of EventPass, EventLeaderAcquired and
 	// EventLeaderLost.
 	Term int64
-	// Duration is how long the publish of an EventPublished, or the whole
-	// pass of an EventPass, took.
+	// Duration is how long the publish of an EventPublished or EventFailed,
+	// or the whole pass of an EventPass, took. For EventFailed it includes
+	// the wait for PublishTimeout when the publisher timed out.
 	Duration time.Duration
 	// Err is the error of EventFailed, EventDead and EventError. It is the
 	// publisher's error as returned, not the redacted text of ErrorText.

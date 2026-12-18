@@ -112,6 +112,31 @@ func TestRelayRetriesInOrder(t *testing.T) {
 	}
 }
 
+func TestRelayFailedEventCarriesDuration(t *testing.T) {
+	o := newOutbox(t, Config{})
+	enqueue(t, o, msg("a", "1"))
+	const slow = 50 * time.Millisecond
+	var failed atomic.Int64
+	obs := ObserverFunc(func(_ context.Context, e Event) {
+		if e.Kind == EventFailed {
+			failed.CompareAndSwap(0, int64(e.Duration))
+		}
+	})
+	var first atomic.Bool
+	rec := newRecorder(t, func(_ context.Context, _ Delivery) error {
+		if first.CompareAndSwap(false, true) {
+			time.Sleep(slow)
+			return errors.New("broker said no")
+		}
+		return nil
+	})
+	runRelay(t, newRelay(t, o, rec, fastRelay(obs)))
+	waitFor(t, 15*time.Second, "delivery", func() bool { return rec.n() == 1 })
+	if d := time.Duration(failed.Load()); d < slow {
+		t.Fatalf("EventFailed.Duration = %v, want at least %v", d, slow)
+	}
+}
+
 func TestRelayRetryAfterCountsNoAttempt(t *testing.T) {
 	o := newOutbox(t, Config{})
 	enqueue(t, o, msg("a", "1"), msg("a", "2"))
