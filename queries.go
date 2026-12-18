@@ -230,3 +230,40 @@ func buildQueries(render func(string) string) queries {
 		stats:          render(sqlStats),
 	}
 }
+
+// sqlCheckPrivileges lists what CheckPrivileges reports, one text per
+// finding, for the schema in $1. It reads only catalogs that every role can
+// read.
+const sqlCheckPrivileges = `
+WITH m AS (
+  SELECT c.oid, c.relowner, c.relacl
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname = $1 AND c.relname = 'messages'
+), f AS (
+  SELECT p.proowner, p.proacl
+    FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+   WHERE n.nspname = $1 AND p.proname = 'enqueue'
+), grants AS (
+  SELECT x.grantee, false AS columns FROM m, aclexplode(m.relacl) x
+   WHERE x.privilege_type = 'INSERT' AND x.grantee <> m.relowner
+  UNION
+  SELECT x.grantee, true FROM m JOIN pg_attribute a ON a.attrelid = m.oid AND a.attacl IS NOT NULL, aclexplode(a.attacl) x
+   WHERE x.privilege_type = 'INSERT' AND x.grantee <> m.relowner
+)
+SELECT finding FROM (
+  SELECT 1 AS o, format('enqueue() runs as %I, a superuser: as SECURITY DEFINER it gives every caller superuser rights', r.rolname) AS finding
+    FROM f JOIN pg_roles r ON r.oid = f.proowner WHERE r.rolsuper
+  UNION ALL
+  SELECT 2, format('%s holds INSERT on %s of messages, so it can insert without the per-key lock',
+                   CASE g.grantee WHEN 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(g.grantee)) END,
+                   CASE WHEN g.columns THEN 'columns' ELSE 'the table' END)
+    FROM grants g
+  UNION ALL
+  SELECT 3, format('role %I is a member of the owner %I, so it can insert without the per-key lock', r.rolname, pg_get_userbyid(m.relowner))
+    FROM m, pg_roles r
+   WHERE r.oid <> m.relowner AND NOT r.rolsuper AND pg_has_role(r.oid, m.relowner, 'USAGE')
+  UNION ALL
+  SELECT 4, 'PUBLIC may execute enqueue()'
+    FROM f WHERE f.proacl IS NULL
+       OR EXISTS (SELECT 1 FROM aclexplode(f.proacl) x WHERE x.grantee = 0 AND x.privilege_type = 'EXECUTE')
+) s ORDER BY o, finding`

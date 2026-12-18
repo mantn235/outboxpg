@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -241,6 +242,98 @@ func TestNonSuperuserOwner(t *testing.T) {
 	}
 	runRelay(t, r)
 	waitFor(t, 15*time.Second, "both delivered", func() bool { return rec.n() == 2 })
+}
+
+// TestCheckPrivileges sets up the outbox as SECURITY.md asks, with an owner
+// that is not a superuser, then breaks each rule in turn: CheckPrivileges
+// must pass the clean setup and name every broken rule.
+func TestCheckPrivileges(t *testing.T) {
+	pool := needDB(t)
+	o, err := New(Config{Schema: randomSchema()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+o.qschema+" CASCADE") })
+	suffix := o.schema[len("obtest_"):]
+	owner, producer, relay, other := "obw_"+suffix, "obp_"+suffix, "obr_"+suffix, "obo_"+suffix
+	createRoles(t, owner, producer, relay, other)
+	db := pgx.Identifier{testPool.Config().ConnConfig.Database}.Sanitize()
+	if _, err = pool.Exec(t.Context(), "GRANT CREATE ON DATABASE "+db+" TO "+pgx.Identifier{owner}.Sanitize()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), "REVOKE CREATE ON DATABASE "+db+" FROM "+pgx.Identifier{owner}.Sanitize())
+	})
+	own := poolAs(t, owner)
+	if err = o.Migrate(t.Context(), own); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = own.Exec(t.Context(), o.GrantSQL(producer, relay)); err != nil {
+		t.Fatal(err)
+	}
+	if err = o.CheckPrivileges(t.Context(), poolAs(t, relay)); err != nil {
+		t.Fatalf("clean setup: %v", err)
+	}
+
+	q := pgx.Identifier{other}.Sanitize()
+	fn := "__S__.enqueue(int4, int4[], text[], text[], text[], text[], bytea[])"
+	steps := []struct{ grant, revoke, want string }{
+		{"GRANT INSERT (payload) ON __S__.messages TO " + q, "REVOKE INSERT (payload) ON __S__.messages FROM " + q, other + " holds INSERT on columns of messages"},
+		{"GRANT INSERT ON __S__.messages TO " + q, "REVOKE INSERT ON __S__.messages FROM " + q, other + " holds INSERT on the table"},
+		{"GRANT INSERT ON __S__.messages TO PUBLIC", "REVOKE INSERT ON __S__.messages FROM PUBLIC", "PUBLIC holds INSERT on the table"},
+		{"GRANT EXECUTE ON FUNCTION " + fn + " TO PUBLIC", "REVOKE EXECUTE ON FUNCTION " + fn + " FROM PUBLIC", "PUBLIC may execute enqueue()"},
+	}
+	for _, s := range steps {
+		if _, err = own.Exec(t.Context(), o.render(s.grant)); err != nil {
+			t.Fatal(err)
+		}
+		err = o.CheckPrivileges(t.Context(), pool)
+		if !errors.Is(err, ErrUnsafePrivileges) || !strings.Contains(err.Error(), s.want) {
+			t.Errorf("after %q: %v, want a finding %q", s.grant, err, s.want)
+		}
+		if _, err = own.Exec(t.Context(), o.render(s.revoke)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err = pool.Exec(t.Context(), "GRANT "+pgx.Identifier{owner}.Sanitize()+" TO "+q); err != nil {
+		t.Fatal(err)
+	}
+	err = o.CheckPrivileges(t.Context(), pool)
+	if want := "role " + other + " is a member of the owner " + owner; !errors.Is(err, ErrUnsafePrivileges) || !strings.Contains(err.Error(), want) {
+		t.Errorf("member of the owner: %v, want a finding %q", err, want)
+	}
+	if _, err = pool.Exec(t.Context(), "REVOKE "+pgx.Identifier{owner}.Sanitize()+" FROM "+q); err != nil {
+		t.Fatal(err)
+	}
+	if err = o.CheckPrivileges(t.Context(), pool); err != nil {
+		t.Fatalf("after every revoke: %v", err)
+	}
+}
+
+// TestCheckPrivilegesSuperuserOwner checks the finding for a schema that a
+// superuser migrated, as the test user does.
+func TestCheckPrivilegesSuperuserOwner(t *testing.T) {
+	pool := needDB(t)
+	var super bool
+	if err := pool.QueryRow(t.Context(), "SELECT rolsuper FROM pg_roles WHERE rolname = current_user").Scan(&super); err != nil {
+		t.Fatal(err)
+	}
+	if !super {
+		t.Skip("the test user is not a superuser")
+	}
+	o := newOutbox(t, Config{})
+	err := o.CheckPrivileges(t.Context(), pool)
+	if !errors.Is(err, ErrUnsafePrivileges) || !strings.Contains(err.Error(), "a superuser") {
+		t.Fatalf("CheckPrivileges = %v, want the superuser finding", err)
+	}
+	o2, err := New(Config{Schema: randomSchema()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o2.CheckPrivileges(t.Context(), pool); !errors.Is(err, ErrNotMigrated) {
+		t.Fatalf("unmigrated schema: %v, want ErrNotMigrated", err)
+	}
 }
 
 // TestGrantSQLRoleNamesWithPlaceholders grants to roles whose names contain

@@ -6,6 +6,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 
+- `Outbox.CheckPrivileges` checks the privilege rules that `Migrate` does not enforce: the owner of `enqueue()` is not a superuser, no other role holds `INSERT` on `messages` (table-level or on some columns), no role but a superuser is a member of the owner, and `PUBLIC` may not execute `enqueue()`. It returns an error wrapping the new `ErrUnsafePrivileges` that lists every finding.
 - Package `publishertest` checks a `Publisher` against the parts of its contract a test can observe: concurrent keys, a cancelled context, a rejected message (must be `Permanent`), a silent destination (must return when the context ends) and an outage (must not be `Permanent`). Fault hooks are optional.
 - `Event.Class` says how the relay treated the failure of an `EventFailed` or `EventDead`: `FailureTransient`, `FailurePermanent`, `FailureRetryAfter`, `FailureUnavailable`, or `FailureAborted` when the relay cancelled the publish itself. `FailureClass.String` gives a stable metric label, so observers no longer classify errors again.
 - `ClassOf(err)` returns the class that `Permanent`, `RetryAfter` or `Unavailable` gave to an error, so a publisher's tests can check its classification.
