@@ -186,6 +186,7 @@ A statement that alters a table in use waits for every transaction on that table
 **Tests a migration must pass.**
 
 - A fresh install at *N* and an upgrade from version 1 through *N* produce the same catalog: tables, columns, constraints, functions with their settings, and grants (`TestInstallPathsMatch`, `TestUpgradeFromV1`).
+- A released migration's SQL never changes: `TestReleasedMigrationsUnchanged` pins its SHA-256 and its `min_reader`.
 - When `min_reader(N)` ≤ *N* − 1, older code must still run on *N*. Running the previous release's test suite against a migrated database is not practical, because those tests run their own `Migrate`, which refuses a newer schema. Instead the migration states why each statement the older build sends still works, and a test exercises the older calling convention where it changed. For version 2 these are `TestEnqueueSameKeyAcrossLockClasses`, which calls `enqueue()` with another class, and the relay tests, whose statements are those of v0.1.x apart from the lease queries.
 
 **Considered and rejected.**

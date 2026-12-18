@@ -2,6 +2,7 @@ package outboxpg
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
@@ -353,5 +354,38 @@ func TestFailureClassString(t *testing.T) {
 		if g := c.String(); g != w {
 			t.Errorf("FailureClass(%d).String() = %q, want %q", uint8(c), g, w)
 		}
+	}
+}
+
+// releasedMigrations pins the SQL of every released schema version. A
+// released migration must never change (CONTRIBUTING.md): databases that ran
+// it would differ from new ones, which TestInstallPathsMatch cannot see when
+// the catalog happens to come out the same, as with a changed function body
+// comment or a reordered statement. Add the hash of a new version when it is
+// released; never edit an existing one. The values were the same at every
+// tag from the version's first release to v0.3.0 (checked on 2026-12-18).
+var releasedMigrations = map[int]struct {
+	minReader int
+	sha256    string
+}{
+	1: {1, "dd8545a4fc7e1a75d38f9302b358ec4a2c74cc5723f82313d5b0e50e202970be"}, // v0.1.0
+	2: {1, "7b644218bb5c24e9b0d69f4ecb0ad24cac29bd90a2843e535f8f07c6b89c1106"}, // v0.2.0
+}
+
+func TestReleasedMigrationsUnchanged(t *testing.T) {
+	for _, m := range migrations {
+		want, ok := releasedMigrations[m.version]
+		if !ok {
+			t.Logf("version %d is not released yet: pin its hash in releasedMigrations when it is", m.version)
+			continue
+		}
+		got := fmt.Sprintf("%x", sha256.Sum256([]byte(m.sql)))
+		if got != want.sha256 || m.minReader != want.minReader {
+			t.Errorf("released migration %d changed: min_reader %d, sha256 %s; released with min_reader %d, sha256 %s. Add a new version instead.",
+				m.version, m.minReader, got, want.minReader, want.sha256)
+		}
+	}
+	if len(releasedMigrations) > len(migrations) {
+		t.Errorf("a released migration was removed: %d released, %d present", len(releasedMigrations), len(migrations))
 	}
 }
