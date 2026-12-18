@@ -99,7 +99,18 @@ The contract, in short:
 
 The relay never calls `Publish` concurrently for the same key.
 
-**Deduplicating by `Seq`.** `Delivery.Seq` is the message's position in the schema's queue. Within a key it grows in commit order, and a message keeps it on every attempt, so a duplicate never carries a higher `Seq` than what came after it. A consumer that stores the last `Seq` it applied per key, in the same transaction as the effect, can drop every message at or below it. That covers both duplicates and an old duplicate arriving after a newer message, with one row per key instead of one per message. It holds within one schema of one database. `Seq` has gaps, so a gap is not a loss. A crash or a failover only moves it forward (measured: 7 before an immediate-mode shutdown, 39 after, because PostgreSQL logs 32 values ahead). A point-in-time recovery or a restore from backup can move it back: after one, reset the stored values, or consumers will drop new messages as duplicates. Unkeyed messages have no order; deduplicate them by `ID`.
+**Deduplicating by `Seq`.** `Delivery.Seq` is the message's position in the schema's queue. Within a key it grows in commit order, and a message keeps it on every attempt, so a duplicate never carries a higher `Seq` than what came after it. A consumer that stores the last `Seq` it applied per key, in the same transaction as the effect, can drop every message at or below it. That covers both duplicates and an old duplicate arriving after a newer message, with one row per key instead of one per message. It holds within one schema of one database. `Seq` has gaps, so a gap is not a loss. Unkeyed messages have no order; deduplicate them by `ID`.
+
+> [!WARNING]
+> `Seq` goes back when PostgreSQL loses committed transactions, and consumers then drop **new** messages as duplicates, without an error. Measured with [seq_failover.sh](bench/experiments/seq_failover.sh) on PostgreSQL 18.7:
+>
+> | Event | Next `Seq` |
+> |---|---|
+> | Crash; promotion of a standby that had caught up, or of a synchronous one | Forward |
+> | Promotion of an asynchronous standby that was behind; crash with `synchronous_commit = off` | **Back**: 140 was published, the next was 67 |
+> | Point-in-time recovery, restore from backup | **Back** |
+>
+> After any event in the last two rows, and before producers write again, move the sequence past every number handed out, with a margin no backlog can reach: `SELECT setval('outboxpg.seq', last_value + 1000000000) FROM outboxpg.seq`. If you cannot put that step into your failover, as with automatic failover to an asynchronous standby, deduplicate by `ID` instead.
 
 Check a publisher with [`publishertest.Run`](publishertest): it publishes to several keys at once, and, through hooks you provide, makes the destination reject a message, go silent and go down. It fails when a silent destination holds `Publish` past its context, or when an outage comes back `Permanent`. Durability and per-key routing depend on the broker; test them against the real one.
 
