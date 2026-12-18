@@ -3,6 +3,7 @@ package outboxpg
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -77,6 +78,87 @@ func TestSchemaSQLMatchesMigrate(t *testing.T) {
 	}
 	enqueue(t, o, msg("k", "p"))
 }
+
+// TestMigrateAnalyzesRelayTables installs the schema as a migration tool
+// would, with MigrationSQL, which leaves the tables without statistics, and
+// checks that Migrate then analyzes them, as it would after a restore.
+func TestMigrateAnalyzesRelayTables(t *testing.T) {
+	pool := needDB(t)
+	o, _ := New(Config{Schema: randomSchema()})
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), "DROP SCHEMA "+o.qschema+" CASCADE") })
+	for v := 1; v <= schemaVersion; v++ {
+		step, err := o.MigrationSQL(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(t.Context(), step); err != nil {
+			t.Fatal(err)
+		}
+	}
+	never := func() int {
+		var n int
+		if err := pool.QueryRow(t.Context(), sqlNeverAnalyzed, o.schema).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := never(); n != 3 {
+		t.Fatalf("%d tables never analyzed after MigrationSQL, want 3: the test no longer starts from missing statistics", n)
+	}
+	if err := o.Migrate(t.Context(), pool); err != nil {
+		t.Fatal(err)
+	}
+	if n := never(); n != 0 {
+		t.Fatalf("%d tables still never analyzed after Migrate", n)
+	}
+}
+
+// TestReadWalksTheIndexWithABacklog checks the plan of the relay's read on a
+// backlog of 20,000 messages once autovacuum has analyzed messages, the state
+// a busy outbox is in. The read must walk the seq index and stop at the
+// window, touching a few buffers. Before Migrate analyzed holds and delays,
+// the planner assumed they held rows, sorted the whole backlog and touched
+// about 40,000 buffers.
+func TestReadWalksTheIndexWithABacklog(t *testing.T) {
+	pool := needDB(t)
+	o := newOutbox(t, Config{})
+	const perTx, txs, keys = 10000, 2, 100
+	for range txs {
+		msgs := make([]Message, perTx)
+		for i := range msgs {
+			msgs[i] = msg(fmt.Sprintf("k%d", i%keys), "p")
+		}
+		enqueue(t, o, msgs...)
+	}
+	if _, err := pool.Exec(t.Context(), o.render("ANALYZE __S__.messages")); err != nil {
+		t.Fatal(err)
+	}
+	var plan string
+	if err := pool.QueryRow(t.Context(), "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+o.q.read, 1000, 32<<20).Scan(&plan); err != nil {
+		t.Fatal(err)
+	}
+	var out []struct {
+		Plan struct {
+			Rows float64 `json:"Actual Rows"` // fractional since PostgreSQL 18
+			Hit  int     `json:"Shared Hit Blocks"`
+			Read int     `json:"Shared Read Blocks"`
+		} `json:"Plan"`
+	}
+	if err := json.Unmarshal([]byte(plan), &out); err != nil || len(out) != 1 {
+		t.Fatalf("plan %q: %v", plan, err)
+	}
+	p := out[0].Plan
+	if p.Rows != 1000 {
+		t.Fatalf("read returned %v rows, want 1000", p.Rows)
+	}
+	if b := p.Hit + p.Read; b > maxReadBuffers {
+		t.Fatalf("read touched %d buffers for a window of 1000 rows, want at most %d: the plan scans the backlog\n%s", b, maxReadBuffers, plan)
+	}
+}
+
+// maxReadBuffers bounds the buffers one read of 1,000 rows may touch: about
+// 20 with an index walk, about 40,000 with a sort of 20,000 rows.
+const maxReadBuffers = 2000
 
 // TestInstallPathsMatch checks that the three ways to install the schema
 // build the same catalog: Migrate, SchemaSQL, and MigrationSQL applied one

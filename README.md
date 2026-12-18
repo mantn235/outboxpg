@@ -144,6 +144,7 @@ Use the aggregate id. `Enqueue` takes a transaction-scoped advisory lock per dis
 | Drop for good | `ob.Discard(ctx, pool, key, id)`: the only way a message leaves without being published. |
 | Unstick a leader | `ob.ForceResign(ctx, pool)`: the leader stops within `LeaseRenew`; a new one starts within `LeaseTTL`. |
 | Least-privilege roles | `ob.GrantSQL("app_producer", "app_relay")` returns the GRANTs: the producer may only call `enqueue()`; the relay role runs the relay and the operator calls. Neither needs to own the schema. Run it as the owner, which must not be a superuser, after each `Migrate` that changes the version. Grant nobody else `INSERT` on `messages`, not even on some columns: that skips the per-key lock. [SECURITY.md](SECURITY.md) has a query that checks it. |
+| After a restore | Run `Migrate` as the owner again: it analyzes the outbox tables when they have no planner statistics, without which the relay's read sorts the whole backlog ([DESIGN §8](docs/DESIGN.md#8-degradation-under-long-transactions)). With your own migration tool, run `ANALYZE` on `messages`, `holds` and `delays` once. |
 | Metrics, tracing and logs | `RelayConfig.Observer` receives an `Event` per publish, failure, dead message, pass, leadership change and breaker change. Events never carry payloads or headers. It is the only hook: log from it ([example](example_test.go)). |
 
 Defaults: poll 250 ms, backing off to 1 s when idle; read window 1,000 rows or 32 MiB; 64 keys in flight; 20 attempts with jittered exponential backoff (100 ms up to 30 s); lease 10 s, renewed every 3 s; 10 s shutdown grace.
@@ -158,6 +159,7 @@ Measured on 2026-12-17 on a laptop (Apple M4, 10 cores; PostgreSQL 18.7, `fsync=
 | Relay, no-op publisher (its own ceiling) | 33k–141k msg/s from a 100k–200k backlog |
 | Relay, 5 ms broker ack, 64 keys in flight | 7.7k–10.3k msg/s; theoretical bound 64 / 5 ms = 12.8k |
 | Relay allocations | about 21 allocations, about 2.1 KB per message |
+| One read of 1,000 rows from a 200k backlog (2026-12-18, [read_plan.sh](bench/experiments/read_plan.sh)) | 1.1–1.3 ms. Before v0.3.0, when `holds` and `delays` were never analyzed, 98–117 ms. |
 | Head read with 200k dead tuples held by a long transaction | about 8–10 ms per read, against 0.1 ms after vacuum. Delivery slows down; it does not stop. |
 
 Throughput per key is bounded by 1 / broker ack latency, because each message waits for the previous one of its key. That is the price of per-key order. Pipelining several messages of one key per round trip is not offered: it would need a publisher contract for partial acknowledgement, and no measurement has shown the need yet.
