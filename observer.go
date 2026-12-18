@@ -66,6 +66,12 @@ type Event struct {
 	// or the whole pass of an EventPass, took. For EventFailed it includes
 	// the wait for PublishTimeout when the publisher timed out.
 	Duration time.Duration
+	// Class is how the relay treated the failure of an EventFailed, and for
+	// EventDead the class of the failure that made the message dead:
+	// FailurePermanent, or FailureTransient when MaxAttempts ran out. A
+	// FailureTransient that came with an outage, when the same pass opened
+	// the breaker or found it open, counted no attempt.
+	Class FailureClass
 	// Err is the error of EventFailed, EventDead and EventError. It is the
 	// publisher's error as returned, not the redacted text of ErrorText.
 	Err error

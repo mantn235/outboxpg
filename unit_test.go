@@ -132,18 +132,26 @@ func TestClassify(t *testing.T) {
 	base := errors.New("x")
 	cases := []struct {
 		err   error
-		class errClass
+		class FailureClass
 	}{
-		{base, classTransient},
-		{Permanent(base), classPermanent},
-		{Unavailable(base), classUnavailable},
-		{RetryAfter(base, time.Second), classRetryAfter},
-		{errors.Join(errors.New("y"), Permanent(base)), classPermanent},
+		{base, FailureTransient},
+		{Permanent(base), FailurePermanent},
+		{Unavailable(base), FailureUnavailable},
+		{RetryAfter(base, time.Second), FailureRetryAfter},
+		{errors.Join(errors.New("y"), Permanent(base)), FailurePermanent},
 	}
 	for _, c := range cases {
 		if got, _ := classify(c.err); got != c.class {
 			t.Errorf("classify(%v) = %d, want %d", c.err, got, c.class)
 		}
+	}
+	for _, c := range cases {
+		if got := ClassOf(c.err); got != c.class {
+			t.Errorf("ClassOf(%v) = %v, want %v", c.err, got, c.class)
+		}
+	}
+	if got := ClassOf(nil); got != 0 {
+		t.Errorf("ClassOf(nil) = %v, want 0", got)
 	}
 	if _, d := classify(RetryAfter(base, 2*time.Second)); d != 2*time.Second {
 		t.Fatalf("RetryAfter delay = %v", d)
@@ -232,17 +240,17 @@ type breakerStep struct {
 func TestBreaker(t *testing.T) {
 	var events []EventKind
 	r := &Relay{cfg: RelayConfig{Observer: ObserverFunc(func(_ context.Context, e Event) { events = append(events, e.Kind) })}}
-	fail := func(key string, c errClass) failure {
+	fail := func(key string, c FailureClass) failure {
 		return failure{r: row{msg: Message{Key: key, ID: uuid.NewV7()}}, class: c}
 	}
 	transient := func(keys ...string) []failure {
 		var fs []failure
 		for _, k := range keys {
-			fs = append(fs, fail(k, classTransient))
+			fs = append(fs, fail(k, FailureTransient))
 		}
 		return fs
 	}
-	unavailable := func() []failure { return []failure{fail("a", classUnavailable)} }
+	unavailable := func() []failure { return []failure{fail("a", FailureUnavailable)} }
 	steps := []breakerStep{
 		{"two failing keys without an ack are bad messages", false, &outcome{failures: transient("a", "b")}, false, false, 0},
 		{"three failing keys with an ack mean the destination works", false, &outcome{acked: []int64{1}, failures: transient("a", "b", "c")}, false, false, 0},
@@ -327,6 +335,23 @@ func TestCompatible(t *testing.T) {
 		err := compatible(c.st, 2)
 		if (c.want == nil) != (err == nil) || (c.want != nil && !errors.Is(err, c.want)) {
 			t.Errorf("compatible(%+v, 2) = %v, want %v", c.st, err, c.want)
+		}
+	}
+}
+
+func TestFailureClassString(t *testing.T) {
+	want := map[FailureClass]string{
+		0:                  "unknown",
+		FailureTransient:   "transient",
+		FailurePermanent:   "permanent",
+		FailureRetryAfter:  "retry_after",
+		FailureUnavailable: "unavailable",
+		FailureAborted:     "aborted",
+		FailureAborted + 1: "unknown",
+	}
+	for c, w := range want {
+		if g := c.String(); g != w {
+			t.Errorf("FailureClass(%d).String() = %q, want %q", uint8(c), g, w)
 		}
 	}
 }

@@ -37,9 +37,9 @@ func (r *Relay) updateBreaker(ctx context.Context, b *breaker, probe bool, out *
 	failedKeys := make(map[string]struct{})
 	for _, f := range out.failures {
 		switch f.class {
-		case classUnavailable:
+		case FailureUnavailable:
 			unavailable = true
-		case classTransient:
+		case FailureTransient:
 			failedKeys[failureKey(f)] = struct{}{}
 		}
 	}
