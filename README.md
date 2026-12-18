@@ -10,7 +10,7 @@ A transactional outbox for PostgreSQL and Go, with per-key commit-order delivery
 go get github.com/mantn235/outboxpg
 ```
 
-> **Status: pre-release (v0.3.0).** The API may still change before v1.0.0. Upgrading from v0.1.x changes privileges: read [Upgrading](#upgrading) first. The test suite, including a model-based ordering test with a negative control, passes with `-race` on PostgreSQL 15 to 19 in CI, and through PgBouncer in transaction mode, for every pull request, and locally on PostgreSQL 18.7 (2026-12-18). v0.1.x was also run locally on 15.20, 16.16, 17.12 and 19.0 (2026-12-17). No production use is known. Read [Limitations](#limitations) before adopting it.
+> **Status: pre-release (v0.4.0).** The API may still change before v1.0.0. Upgrading from v0.1.x changes privileges: read [Upgrading](#upgrading) first. The test suite, including a model-based ordering test with a negative control, passes with `-race` on PostgreSQL 15 to 19 in CI, and through PgBouncer in transaction mode, for every pull request, and locally on PostgreSQL 18.7 (2026-12-18). v0.1.x was also run locally on 15.20, 16.16, 17.12 and 19.0 (2026-12-17). No production use is known. Read [Limitations](#limitations) before adopting it.
 
 ## What it solves
 

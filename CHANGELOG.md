@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-19
+
+The schema stays at version 2; no migration is needed.
+
 ### Added
 
 - [examples/kafka](examples/kafka): a Kafka publisher with franz-go, in its own module, checked with `publishertest` against an in-process Kafka, and a soak test that runs producer, two relays and a verifying consumer against PostgreSQL 18 and Kafka 4.4 for hours while Kafka, the leader and PostgreSQL are killed. CI runs the example's tests.
@@ -86,7 +90,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `GrantSQL` for least-privilege producer and relay roles.
 - The `enqueue()` function runs with `search_path = pg_catalog, pg_temp`, so a caller's `search_path` cannot change what it resolves.
 
-[Unreleased]: https://github.com/mantn235/outboxpg/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/mantn235/outboxpg/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/mantn235/outboxpg/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/mantn235/outboxpg/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/mantn235/outboxpg/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/mantn235/outboxpg/compare/v0.1.1...v0.2.0
