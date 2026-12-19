@@ -429,6 +429,29 @@ func TestRelayPlainErrorsOnManyKeysAreAnOutage(t *testing.T) {
 	waitFor(t, 10*time.Second, "all delivered", func() bool { return rec.n() == 6 })
 }
 
+// After an outage that ends for some keys only, such as a Kafka cluster that
+// comes back without one of its partitions, the probe must not stay on the
+// oldest message: its key may be the one that is still down, and while the
+// breaker is open no other key is delivered.
+func TestRelayProbesOtherKeysWhileTheOldestStaysDown(t *testing.T) {
+	o := newOutbox(t, Config{})
+	for i := range 6 {
+		enqueue(t, o, msg("k"+strconv.Itoa(i), "1"))
+	}
+	var recovered atomic.Bool
+	rec := newRecorder(t, func(_ context.Context, d Delivery) error {
+		if !recovered.Load() || d.Key == "k0" {
+			return errors.New("partition has no leader")
+		}
+		return nil
+	})
+	ev := &events{}
+	runRelay(t, newRelay(t, o, rec, fastRelay(ev)))
+	waitFor(t, 15*time.Second, "breaker open", func() bool { return ev.has(EventBreakerOpened) })
+	recovered.Store(true)
+	waitFor(t, 15*time.Second, "the recovered keys", func() bool { return rec.n() == 5 })
+}
+
 func TestRelayPanickingPublisherIsAnError(t *testing.T) {
 	o := newOutbox(t, Config{})
 	enqueue(t, o, msg("a", "1"))

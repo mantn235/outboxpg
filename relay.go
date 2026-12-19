@@ -497,7 +497,7 @@ func (r *Relay) pass(leaderCtx, pubCtx context.Context, term int64, b *breaker) 
 	chains := plan(rows)
 	probe := b.open
 	if probe && len(chains) > 0 {
-		chains = []chain{{key: chains[0].key, rows: chains[0].rows[:1]}}
+		chains = b.probe(chains)
 	}
 
 	out := &outcome{}
