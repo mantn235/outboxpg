@@ -114,6 +114,16 @@ After a pass that read nothing, the wait doubles from `PollInterval` up to `Idle
 
 **Circuit breaker.** A broker outage must not burn attempts and dead-letter the backlog. The breaker opens on any `Unavailable`. It also opens when **three or more distinct keys** fail with plain errors in a pass that acknowledged nothing. One bad message fails one key; an outage fails all of them. Plain errors in the pass that opened it are not counted. While open, each pass publishes **one probe message** after a delay that doubles from 1 s to 30 s. Each probe takes the head of a different key: a failed probe records nothing, so probing only the oldest message would stop every key for as long as that one's partition stays down. The first acknowledgement closes it.
 
+**Partial outage.** When part of the destination does not answer, such as some partitions of a Kafka topic, its keys compete with the healthy ones for three things:
+
+| Shared | How unreachable keys use it up | What protects it |
+|---|---|---|
+| The pass | It ends with its slowest chain, and nothing new is read until then. | The publisher gives up early, see below. |
+| The `MaxInFlightKeys` slots | Each key holds one for a whole `PublishTimeout`. | The same. |
+| The read window | It holds the oldest rows, and the backlog of keys that cannot be delivered is the oldest. | A failed key is delayed, and its rows leave the window. After a full window that delayed a key for at least `PollInterval`, the relay reads again at once, so it gets past such a backlog before the keys return. |
+
+The breaker does not help. While healthy keys are acknowledged this is no outage to it, and if it opens, because a window held only unreachable keys, it pauses the healthy ones too. The relay sees keys, not which of them share a fate; the publisher knows. So the isolation belongs in the publisher: return `RetryAfter` at once for a part known to be down. [examples/kafka/gate.go](../examples/kafka/gate.go) does this per partition, with measurements in its [README](../examples/kafka/README.md#a-partial-outage).
+
 **Dead messages and holds.** A dead keyed message holds its key: none of the key's later messages is published. Skipping it would break order for every consumer, and the product decision is not to offer a skip mode. `Requeue` resets the message and releases the hold atomically, so it is published again ahead of its followers. `Discard` deletes it and releases the hold. Both act only if that exact message is the key's dead head. Unkeyed dead messages hold nothing.
 
 **Stored error text** passes through `ErrorText`, a redaction hook. It is stripped of NUL, made valid UTF-8, and cut to 2 KiB on a rune boundary.

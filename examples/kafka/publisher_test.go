@@ -168,6 +168,15 @@ func TestClassify(t *testing.T) {
 // that never replies stands for a silent broker, and closing the cluster for
 // an outage.
 func TestPublisherContract(t *testing.T) {
+	t.Run("plain", func(t *testing.T) { contract(t, func(p *Publisher) outboxpg.Publisher { return p }) })
+	t.Run("gated", func(t *testing.T) {
+		contract(t, func(p *Publisher) outboxpg.Publisher { return NewGate(p, ByPartition(3), GateConfig{}) })
+	})
+}
+
+// contract runs the suite against a Publisher, as wrapped by wrap.
+func contract(t *testing.T, wrap func(*Publisher) outboxpg.Publisher) {
+	t.Helper()
 	var c *kfake.Cluster
 	var silent atomic.Bool
 	publishertest.Run(t, publishertest.Harness{
@@ -178,7 +187,7 @@ func TestPublisherContract(t *testing.T) {
 				c.KeepControl()
 				return nil, nil, silent.Load()
 			})
-			return New(client(t, c), testTopic)
+			return wrap(New(client(t, c), testTopic))
 		},
 		Rejected: func(*testing.T) outboxpg.Delivery {
 			d := delivery("big")

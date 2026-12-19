@@ -22,6 +22,30 @@ Three things the tests found:
 
 `go test -race ./...` runs the publisher against `kfake`, an in-process Kafka, including `publishertest.Run`.
 
+## A partial outage
+
+When some partitions cannot take writes and the rest can, a plain `Publisher` lets the dead part stop the healthy one: [DESIGN §6](../../docs/DESIGN.md#6-failures) says why. `gate.go` isolates each partition:
+
+```go
+pub := kafkaoutbox.NewGate(kafkaoutbox.New(client, topic), kafkaoutbox.ByPartition(12), kafkaoutbox.GateConfig{})
+```
+
+After one publish goes unacknowledged for `AckTimeout` (5 s), the partition is blocked. Its messages get `RetryAfter` at once, which counts no attempt, except one probe every 5 s of at most 500 ms. The first acknowledgement opens it again.
+
+Measured on 2026-12-19 with `scripts/partial.sh`: three brokers, 12 partitions with one replica each, 300 messages/s over 1,000 keys, broker 2 killed for 6 minutes, which left 4 partitions without a leader. Healthy keys receive 200 messages/s. One run each, on the laptop of the soak test:
+
+| Publisher | Healthy keys delivered, from 30 s to 6 min into the run | Oldest at delivery |
+|---|---|---|
+| Plain, `PublishTimeout` 30 s (the default) | 4.8 msg/s | 358 s |
+| Plain, `PublishTimeout` 5 s | 8.0 msg/s, then none: the breaker opened | 374 s |
+| Plain, 5 s, timeouts returned as `RetryAfter` | 27 msg/s | 321 s |
+| Gate, but probes may take 5 s | 45 msg/s in the first 100 s, then none | 272 s |
+| Gate | 204 msg/s throughout | 3.8 s, after 5.3 s when the broker died |
+
+No run lost or reordered a message, and none went dead. The gated run had 21 duplicates in 126,000 messages. The plain rows ran on v0.4.1, the last one on the relay that reads on after a full window of delayed keys; without that change the gated run fell behind again after about 3.5 minutes.
+
+Limits: the longer the outage, the longer the backlog the relay has to step over each time its keys return. At the end of the 6 minutes the margin was shrinking, and hours were not measured; raise `GateConfig.RetryAfter` for those. Only dead partitions were tested, not slow ones or ones below `min.insync.replicas`. Keep `AckTimeout` above the time a leader election takes in a rolling restart.
+
 ## The soak test
 
 ```sh

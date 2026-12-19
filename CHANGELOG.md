@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- [examples/kafka/gate.go](examples/kafka/gate.go): a `Publisher` wrapper that keeps unreachable Kafka partitions from stalling the healthy ones, and `scripts/partial.sh`, which measures it. DESIGN §6 explains partial outages.
+
 ### Fixed
 
 - After a full read window in which every key failed fast, the relay waited `PollInterval` before reading on. With a long backlog of keys that could not be delivered, those keys were due again before the relay got past them, and healthy keys behind them were starved. It now reads on at once when the failed keys are delayed for at least `PollInterval`.
