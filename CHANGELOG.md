@@ -6,6 +6,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
+- After a full read window in which every key failed fast, the relay waited `PollInterval` before reading on. With a long backlog of keys that could not be delivered, those keys were due again before the relay got past them, and healthy keys behind them were starved. It now reads on at once when the failed keys are delayed for at least `PollInterval`.
 - While the circuit breaker was open, the relay probed only the oldest message. If the destination came back for other keys but not for that one, for example a Kafka cluster with one partition still without a leader, no key was delivered until it did. Each probe now takes a different key. A partial outage alone could open the breaker, when a pass happened to hold only keys of the broken part.
 
 ## [0.4.1] - 2026-12-19

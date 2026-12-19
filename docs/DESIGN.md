@@ -86,7 +86,7 @@ Delivered rows are **deleted**, never marked. Marking would leave the table grow
 
 ### 4.3 Wake-ups and idle cost
 
-After a pass that read nothing, the wait doubles from `PollInterval` up to `IdleInterval`. Idle databases, and serverless compute, are then not kept busy. A full window that made progress starts the next pass at once. `Wake()` cuts any wait short, but only in the leader's own process; another replica's commit waits at most `IdleInterval` (default 1 s; an idle pass is one indexed read, measured at about 0.3 ms p50). There is no `LISTEN/NOTIFY`: it needs a dedicated session connection, which PgBouncer transaction mode breaks, and polling with wake-ups is enough.
+After a pass that read nothing, the wait doubles from `PollInterval` up to `IdleInterval`. Idle databases, and serverless compute, are then not kept busy. A full window that made progress starts the next pass at once. Delaying a failed key for at least `PollInterval` is progress too: its rows leave the window, and the rows behind them can be read before it returns. `Wake()` cuts any wait short, but only in the leader's own process; another replica's commit waits at most `IdleInterval` (default 1 s; an idle pass is one indexed read, measured at about 0.3 ms p50). There is no `LISTEN/NOTIFY`: it needs a dedicated session connection, which PgBouncer transaction mode breaks, and polling with wake-ups is enough.
 
 ## 5. Leadership
 
