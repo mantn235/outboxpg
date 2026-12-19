@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-19
+
+Two fixes in the relay for a destination that is only partly down. No API change; the schema stays at version 2.
+
 ### Added
 
 - [examples/kafka/gate.go](examples/kafka/gate.go): a `Publisher` wrapper that keeps unreachable Kafka partitions from stalling the healthy ones, and `scripts/partial.sh`, which measures it, also for slow partitions and outages of an hour. DESIGN §6 explains partial outages.
@@ -115,7 +119,8 @@ The schema stays at version 2; no migration is needed.
 - `GrantSQL` for least-privilege producer and relay roles.
 - The `enqueue()` function runs with `search_path = pg_catalog, pg_temp`, so a caller's `search_path` cannot change what it resolves.
 
-[Unreleased]: https://github.com/mantn235/outboxpg/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/mantn235/outboxpg/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/mantn235/outboxpg/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/mantn235/outboxpg/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/mantn235/outboxpg/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/mantn235/outboxpg/compare/v0.2.1...v0.3.0
