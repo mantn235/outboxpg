@@ -46,7 +46,8 @@ func main() {
 
 type options struct {
 	name, dsn, brokers, mode string
-	victim, rate             int
+	victim, rate, backlog    int
+	stall                    time.Duration
 	timeout, every           time.Duration
 	run, drain               time.Duration
 }
@@ -56,9 +57,11 @@ func run() error {
 	flag.StringVar(&o.name, "name", "plain", "names the schema and the topic; one run per name")
 	flag.StringVar(&o.dsn, "dsn", "postgres://soak:soak@localhost:55432/soak?sslmode=disable", "PostgreSQL DSN")
 	flag.StringVar(&o.brokers, "brokers", "localhost:9092,localhost:9192,localhost:9292", "seed brokers")
-	flag.StringVar(&o.mode, "mode", "plain", "publisher: plain, retryafter (a timeout counts no attempt), gate, or slowprobe (a gate whose probes take 5s)")
+	flag.StringVar(&o.mode, "mode", "plain", "publisher: plain, retryafter (a timeout counts no attempt), gate, strict (a gate with AckTimeout 1s) or slowprobe (a gate whose probes take 5s)")
 	flag.IntVar(&o.victim, "victim", 2, "id of the broker that will be killed")
 	flag.IntVar(&o.rate, "rate", 300, "messages enqueued per second")
+	flag.DurationVar(&o.stall, "stall", 0, "delay every publish to the victim's partitions by this, without killing anything")
+	flag.IntVar(&o.backlog, "backlog", 0, "messages enqueued first for every key of the victim, as a long outage leaves them")
 	flag.DurationVar(&o.timeout, "publish-timeout", 0, "RelayConfig.PublishTimeout (0 for the default)")
 	flag.DurationVar(&o.every, "every", 10*time.Second, "report interval")
 	flag.DurationVar(&o.run, "run", time.Minute, "how long to enqueue")
@@ -93,7 +96,7 @@ func run() error {
 	fmt.Printf("%s: partitions led by broker %d: %v\n", o.name, o.victim, bad)
 
 	m := &meter{bad: bad, part: kgo.StickyKeyPartitioner(nil).ForTopic(topic)}
-	pub, err := newPublisher(o.mode, cl, topic)
+	pub, err := newPublisher(o.mode, m.stalled(kafkaoutbox.New(cl, topic), o.stall))
 	if err != nil {
 		return err
 	}
@@ -101,12 +104,14 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	last := make([]uint64, keys)
+	if berr := enqueueBacklog(ctx, ob, pool, m, last, o); berr != nil {
+		return berr
+	}
 	rctx, stopRelay := context.WithCancel(ctx)
 	defer stopRelay()
 	relayDone := make(chan error, 1)
 	go func() { relayDone <- relay.Run(rctx) }()
-
-	last := make([]uint64, keys)
 	start := time.Now()
 	report := func() error { return m.report(ctx, o, time.Since(start), ob, pool, relay) }
 	tick, rep := time.NewTicker(100*time.Millisecond), time.NewTicker(o.every)
@@ -191,6 +196,44 @@ func createTopic(ctx context.Context, cl *kgo.Client, topic string, victim int32
 	return nil, errors.New("the topic has no partition led by the victim")
 }
 
+// enqueueBacklog commits o.backlog messages for every key of the victim, interleaved
+// as they would have arrived.
+func enqueueBacklog(ctx context.Context, ob *outboxpg.Outbox, pool *pgxpool.Pool, m *meter, last []uint64, o options) error {
+	n := o.backlog
+	for range n {
+		var msgs []outboxpg.Message
+		for k := range keys {
+			if m.isBad("k" + strconv.Itoa(k)) {
+				msgs = append(msgs, message(last, k))
+			}
+		}
+		if err := commit(ctx, ob, pool, msgs); err != nil {
+			return err
+		}
+	}
+	if n == 0 {
+		return nil
+	}
+	// Age the rows as if each round had arrived at the steady rate.
+	table := "partial_" + o.name + ".messages" // a flag of this tool, not input
+	_, err := pool.Exec(ctx, `UPDATE `+table+` m
+		SET enqueued_at = now() - make_interval(secs => (b.hi - m.seq)::float8 * $1 / b.n)
+		FROM (SELECT max(seq) AS hi, count(*) AS n FROM `+table+`) b`, float64(n)*keys/float64(o.rate))
+	if err != nil {
+		return err
+	}
+	_, err = pool.Exec(ctx, `VACUUM ANALYZE `+table)
+	return err
+}
+
+// message returns the next message of key k.
+func message(last []uint64, k int) outboxpg.Message {
+	last[k]++
+	body := make([]byte, 256)
+	binary.BigEndian.PutUint64(body, last[k])
+	return outboxpg.Message{Key: "k" + strconv.Itoa(k), Type: "partial", Payload: body}
+}
+
 // enqueue commits messages from+1 to to in one transaction. The payload is
 // the message's number within its key.
 func enqueue(ctx context.Context, ob *outboxpg.Outbox, pool *pgxpool.Pool, last []uint64, from, to int) error {
@@ -199,12 +242,13 @@ func enqueue(ctx context.Context, ob *outboxpg.Outbox, pool *pgxpool.Pool, last 
 	}
 	msgs := make([]outboxpg.Message, 0, to-from)
 	for i := from; i < to; i++ {
-		k := i * 7919 % keys // 7919 is coprime with keys: every key in turn
-		last[k]++
-		body := make([]byte, 256)
-		binary.BigEndian.PutUint64(body, last[k])
-		msgs = append(msgs, outboxpg.Message{Key: "k" + strconv.Itoa(k), Type: "partial", Payload: body})
+		msgs = append(msgs, message(last, i*7919%keys)) // 7919 is coprime with keys: every key in turn
 	}
+	return commit(ctx, ob, pool, msgs)
+}
+
+// commit enqueues msgs in one transaction.
+func commit(ctx context.Context, ob *outboxpg.Outbox, pool *pgxpool.Pool, msgs []outboxpg.Message) error {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -216,9 +260,8 @@ func enqueue(ctx context.Context, ob *outboxpg.Outbox, pool *pgxpool.Pool, last 
 	return tx.Commit(ctx)
 }
 
-// newPublisher returns the publisher under test.
-func newPublisher(mode string, cl *kgo.Client, topic string) (outboxpg.Publisher, error) {
-	p := kafkaoutbox.New(cl, topic)
+// newPublisher returns the publisher under test, around p.
+func newPublisher(mode string, p outboxpg.Publisher) (outboxpg.Publisher, error) {
 	switch mode {
 	case "plain":
 		return p, nil
@@ -232,6 +275,9 @@ func newPublisher(mode string, cl *kgo.Client, topic string) (outboxpg.Publisher
 		}), nil
 	case "gate":
 		return kafkaoutbox.NewGate(p, kafkaoutbox.ByPartition(partitions), kafkaoutbox.GateConfig{}), nil
+	case "strict":
+		cfg := kafkaoutbox.GateConfig{AckTimeout: time.Second}
+		return kafkaoutbox.NewGate(p, kafkaoutbox.ByPartition(partitions), cfg), nil
 	case "slowprobe":
 		cfg := kafkaoutbox.GateConfig{ProbeTimeout: 5 * time.Second}
 		return kafkaoutbox.NewGate(p, kafkaoutbox.ByPartition(partitions), cfg), nil
@@ -253,6 +299,23 @@ type meter struct {
 	failed    int
 	passMax   time.Duration
 	passes    int
+}
+
+// stalled delays publishes to the victim's partitions by d.
+func (m *meter) stalled(p outboxpg.Publisher, d time.Duration) outboxpg.Publisher {
+	if d <= 0 {
+		return p
+	}
+	return publisherFunc(func(ctx context.Context, dl outboxpg.Delivery) error {
+		if m.isBad(dl.Key) {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(d):
+			}
+		}
+		return p.Publish(ctx, dl)
+	})
 }
 
 func (m *meter) wrap(p outboxpg.Publisher) outboxpg.Publisher {

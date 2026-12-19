@@ -28,6 +28,9 @@ import (
 // an outage cannot make its messages dead. It also means the relay's breaker
 // stays closed, and each blocked key costs one UPDATE per RetryAfter.
 //
+// A slow lane is not a silent one. While a lane takes less than AckTimeout, it
+// stays open and the pass waits for it.
+//
 // Like a PublishTimeout, giving up on a publish can duplicate it, never lose
 // it: the broker may still write the record.
 type Gate struct {
@@ -52,7 +55,8 @@ type GateConfig struct {
 	// others, up to once per RetryAfter and lane. Default 500ms.
 	ProbeTimeout time.Duration
 	// RetryAfter is the delay between probes of a blocked lane, and the least
-	// delay before a blocked key is tried again. Default 5s.
+	// delay before a blocked key is tried again: a key whose message is older
+	// than 60 times this waits longer, a minute per hour of age. Default 5s.
 	RetryAfter time.Duration
 }
 
@@ -104,7 +108,7 @@ func (g *Gate) Publish(ctx context.Context, d outboxpg.Delivery) error {
 	}
 	l, closed, probe, ok := g.enter(id)
 	if !ok {
-		return g.later(errLaneBlocked)
+		return g.later(d, errLaneBlocked)
 	}
 
 	timeout := g.cfg.AckTimeout
@@ -134,7 +138,7 @@ func (g *Gate) Publish(ctx context.Context, d outboxpg.Delivery) error {
 	acked = err == nil
 	gaveUp = err != nil && pctx.Err() != nil && ctx.Err() == nil
 	if gaveUp {
-		return g.later(err)
+		return g.later(d, err)
 	}
 	return err
 }
@@ -175,9 +179,22 @@ func (g *Gate) leave(l *lane, probe, acked, gaveUp bool) {
 	}
 }
 
-// later delays a message without counting an attempt. The jitter spreads the
+// later delays d without counting an attempt.
+func (g *Gate) later(d outboxpg.Delivery, err error) error {
+	return outboxpg.RetryAfter(fmt.Errorf("partition blocked: %w", err), g.wait(d))
+}
+
+// wait returns how long a blocked d waits: RetryAfter or a sixtieth of its
+// age, whichever is longer. Every time blocked keys return, the relay has to
+// read past their whole backlog, which grows with the outage. Waiting in
+// proportion keeps that work constant, so an outage of hours costs the
+// healthy keys no more than one of minutes. The age, unlike the time since
+// the lane was blocked, survives a change of leader. The jitter spreads the
 // keys of a lane, so they do not all return in one pass.
-func (g *Gate) later(err error) error {
-	d := g.cfg.RetryAfter
-	return outboxpg.RetryAfter(fmt.Errorf("partition blocked: %w", err), d+rand.N(d/2+1)) //nolint:gosec // jitter, not a secret
+func (g *Gate) wait(d outboxpg.Delivery) time.Duration {
+	w := g.cfg.RetryAfter
+	if !d.EnqueuedAt.IsZero() {
+		w = max(w, time.Since(d.EnqueuedAt)/60)
+	}
+	return w + rand.N(w/2+1) //nolint:gosec // jitter, not a secret
 }

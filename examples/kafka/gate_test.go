@@ -9,7 +9,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 
 	"github.com/mantn235/outboxpg"
 )
@@ -116,6 +118,23 @@ func TestGateProbesAndReopens(t *testing.T) {
 	})
 }
 
+// A blocked key waits a sixtieth of its message's age once that is longer than
+// RetryAfter, plus up to half of it as jitter.
+func TestGateWaitsInProportionToAge(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := NewGate(&lanePublisher{}, laneOfKey, GateConfig{})
+		for _, c := range []struct{ age, want time.Duration }{
+			{0, 5 * time.Second}, {5 * time.Minute, 5 * time.Second}, {time.Hour, time.Minute},
+		} {
+			d := delivery("bad")
+			d.EnqueuedAt = time.Now().Add(-c.age)
+			if got := g.wait(d); got < c.want || got > c.want*3/2 {
+				t.Fatalf("age %v: wait %v, want %v to %v", c.age, got, c.want, c.want*3/2)
+			}
+		}
+	})
+}
+
 // The relay recovers a panicking publisher, so a probe that panics must not
 // leave the lane waiting for it forever.
 func TestGateSurvivesAPanickingProbe(t *testing.T) {
@@ -143,6 +162,52 @@ func TestGateSurvivesAPanickingProbe(t *testing.T) {
 			t.Fatalf("the lane stayed blocked: %v", err)
 		}
 	})
+}
+
+// A partition below min.insync.replicas has a leader, which refuses writes
+// with an error the client retries. To the gate that is the same silence as a
+// partition without a leader.
+func TestGateBlocksAPartitionWithoutEnoughReplicas(t *testing.T) {
+	c := cluster(t)
+	var short atomic.Bool
+	c.ControlKey(int16(kmsg.Produce), func(req kmsg.Request) (kmsg.Response, error, bool) {
+		c.KeepControl()
+		if !short.Load() {
+			return nil, nil, false
+		}
+		res := req.ResponseKind().(*kmsg.ProduceResponse)
+		for _, rt := range req.(*kmsg.ProduceRequest).Topics {
+			t := kmsg.NewProduceResponseTopic()
+			t.Topic, t.TopicID = rt.Topic, rt.TopicID
+			for _, rp := range rt.Partitions {
+				p := kmsg.NewProduceResponseTopicPartition()
+				p.Partition, p.ErrorCode = rp.Partition, kerr.NotEnoughReplicas.Code
+				t.Partitions = append(t.Partitions, p)
+			}
+			res.Topics = append(res.Topics, t)
+		}
+		return res, nil, true
+	})
+	g := NewGate(New(client(t, c), testTopic), ByPartition(3), GateConfig{AckTimeout: 500 * time.Millisecond, RetryAfter: 200 * time.Millisecond})
+	if err := g.Publish(t.Context(), delivery("ord_1")); err != nil {
+		t.Fatal(err)
+	}
+	short.Store(true)
+	for range 2 { // the first finds out, the second is refused at once
+		if err := g.Publish(t.Context(), delivery("ord_1")); outboxpg.ClassOf(err) != outboxpg.FailureRetryAfter {
+			t.Fatalf("err = %v (class %v), want retry after", err, outboxpg.ClassOf(err))
+		}
+	}
+	short.Store(false)
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		err := g.Publish(t.Context(), delivery("ord_1"))
+		if err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the partition did not open again: %v", err)
+		}
+	}
 }
 
 type publisherFunc func(context.Context, outboxpg.Delivery) error

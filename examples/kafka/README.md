@@ -44,7 +44,11 @@ Measured on 2026-12-19 with `scripts/partial.sh`: three brokers, 12 partitions w
 
 No run lost or reordered a message, and none went dead. The gated run had 21 duplicates in 126,000 messages. The plain rows ran on v0.4.1, the last one on the relay that reads on after a full window of delayed keys; without that change the gated run fell behind again after about 3.5 minutes.
 
-Limits: the longer the outage, the longer the backlog the relay has to step over each time its keys return. At the end of the 6 minutes the margin was shrinking, and hours were not measured; raise `GateConfig.RetryAfter` for those. Only dead partitions were tested, not slow ones or ones below `min.insync.replicas`. Keep `AckTimeout` above the time a leader election takes in a rolling restart.
+**Longer outages.** Each time blocked keys return, the relay has to read past their whole backlog, so a blocked key waits `RetryAfter` (5 s) or a sixtieth of its message's age, whichever is longer: a minute per hour. After an outage of an hour its messages therefore take up to a minute and a half to start flowing. Checked by enqueuing first the 1,000 messages per dead key that 55 minutes would leave, about 330,000 in all: over the next 3 minutes healthy keys got 201 msg/s, at most 9 s old. With a fixed 5 s wait they stopped within a minute.
+
+**Slow partitions.** A gate does not help with a partition that answers, but slowly: below `AckTimeout` it stays open, and every pass waits for it. With 3 s per acknowledgement on a third of the partitions, healthy keys got about 33 msg/s, gate or no gate. An `AckTimeout` of 1 s treats such a partition as down: healthy keys got about 190 msg/s once settled, the slow partitions nothing, and at start-up the healthy ones were blocked too for some 20 s. If a destination is slow for long, give it its own schema and relay.
+
+Limits: one run each. A partition below `min.insync.replicas` was tested against the in-process Kafka only; it behaves like a silent one. Unkeyed messages are not gated. Keep `AckTimeout` above the time a leader election takes in a rolling restart.
 
 ## The soak test
 
