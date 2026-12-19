@@ -752,6 +752,38 @@ const idleCap = 300 * time.Millisecond
 // TestRelayIdleWaitIsCapped checks the bound that Wake's documentation
 // promises for a commit in another process: after an idle period, the leader
 // finds a new message within about IdleInterval, without any Wake.
+// Keys that fail at once, such as those of an unreachable partition, can fill
+// the read window many times over. The relay must read past them without a
+// PollInterval between windows, or they are due again before the healthy rows
+// behind them are read.
+func TestRelayReadsPastAFullWindowOfDelayedKeys(t *testing.T) {
+	o := newOutbox(t, Config{})
+	const down, perKey = 20, 50
+	for k := range down {
+		var ms []Message
+		for i := range perKey {
+			ms = append(ms, msg("down"+strconv.Itoa(k), strconv.Itoa(i)))
+		}
+		enqueue(t, o, ms...)
+	}
+	enqueue(t, o, msg("healthy", "1"))
+	rec := newRecorder(t, func(_ context.Context, d Delivery) error {
+		if d.Key != "healthy" {
+			return RetryAfter(errors.New("partition unreachable"), time.Minute)
+		}
+		return nil
+	})
+	cfg := fastRelay(nil)
+	cfg.ReadWindow = perKey // one key per window
+	cfg.PollInterval, cfg.IdleInterval = time.Second, time.Second
+	start := time.Now()
+	runRelay(t, newRelay(t, o, rec, cfg))
+	waitFor(t, 30*time.Second, "the healthy key", func() bool { return rec.n() == 1 })
+	if took := time.Since(start); took > down*cfg.PollInterval/2 {
+		t.Fatalf("healthy key delivered after %v: the relay waited between windows of delayed keys", took)
+	}
+}
+
 func TestRelayIdleWaitIsCapped(t *testing.T) {
 	o := newOutbox(t, Config{})
 	rec := newRecorder(t, nil)

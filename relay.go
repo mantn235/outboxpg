@@ -459,7 +459,8 @@ func earliest(a, b time.Time) time.Time {
 }
 
 // passResult tells the run loop how a pass went: how many rows it read,
-// whether the read window was full, and whether any acked row was deleted.
+// whether the read window was full, and whether the next read will see other
+// rows, because acked rows were deleted or failed keys were delayed.
 type passResult struct {
 	read     int
 	full     bool
@@ -513,7 +514,9 @@ func (r *Relay) pass(leaderCtx, pubCtx context.Context, term int64, b *breaker) 
 	}
 
 	tripped := r.updateBreaker(leaderCtx, b, probe, out)
-	r.recordFailures(wctx, leaderCtx, term, out.failures, tripped)
+	if r.recordFailures(wctx, leaderCtx, term, out.failures, tripped) {
+		res.progress = true
+	}
 
 	r.setStatus(func(s *RelayStatus) { s.LastPass, s.BreakerOpen = time.Now(), b.open })
 	r.emit(leaderCtx, Event{Kind: EventPass, Count: len(rows), Term: term, Duration: time.Since(start)})
@@ -658,9 +661,15 @@ func safePublish(ctx context.Context, p Publisher, d Delivery) (err error) {
 // recordFailures writes the outcome of failed publishes, each statement
 // guarded by the lease term. When the breaker just opened, plain errors are
 // treated as part of the outage and not counted.
-func (r *Relay) recordFailures(wctx, ctx context.Context, term int64, fs []failure, outage bool) {
+//
+// It reports whether a key left the read window for at least PollInterval.
+// Then a full window is worth reading again at once: keys that fail fast, such
+// as those of an unreachable partition, can fill it many times over, and
+// waiting between reads would let them return before the rows behind them are
+// read. A shorter delay does not count, or the loop could spin.
+func (r *Relay) recordFailures(wctx, ctx context.Context, term int64, fs []failure, outage bool) (moved bool) {
 	if len(fs) == 0 || errors.Is(context.Cause(ctx), errLeaseLost) {
-		return
+		return false
 	}
 	batch := &pgx.Batch{}
 	var deadRows []failure
@@ -671,21 +680,24 @@ func (r *Relay) recordFailures(wctx, ctx context.Context, term int64, fs []failu
 		case f.class == FailureAborted, f.class == FailureUnavailable:
 		case f.class == FailureTransient && outage:
 		case f.class == FailureRetryAfter:
+			moved = moved || f.after >= r.cfg.PollInterval
 			batch.Queue(r.o.q.delay, f.r.seq, f.after.Microseconds(), text, r.cfg.Holder, term)
 		case f.class == FailurePermanent || attempt >= r.cfg.MaxAttempts:
 			batch.Queue(r.o.q.dead, f.r.seq, text, r.cfg.Holder, term)
 			deadRows = append(deadRows, f)
+			moved = true
 		default:
 			delay := r.backoff(attempt)
+			moved = moved || delay >= r.cfg.PollInterval
 			batch.Queue(r.o.q.retry, f.r.seq, delay.Microseconds(), text, r.cfg.Holder, term)
 		}
 	}
 	if batch.Len() == 0 {
-		return
+		return false
 	}
 	if err := r.db.SendBatch(wctx, batch).Close(); err != nil {
 		r.emit(ctx, Event{Kind: EventError, Err: fmt.Errorf("outboxpg: record failures: %w", err)})
-		return
+		return false
 	}
 	for _, f := range deadRows {
 		r.emit(ctx, Event{
@@ -693,6 +705,7 @@ func (r *Relay) recordFailures(wctx, ctx context.Context, term int64, fs []failu
 			Attempt: f.r.attempts + 1, Class: f.class, Err: f.err,
 		})
 	}
+	return moved
 }
 
 // backoff calls the configured Backoff, clamped at zero. A panic in it falls
