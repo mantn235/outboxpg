@@ -4,6 +4,14 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-19
+
+Documentation and examples only: the library behaves as in v0.4.0, and the schema stays at version 2. If a consumer deduplicates by `Delivery.Seq`, read the entry under Fixed.
+
+### Added
+
+- The Kafka soak test runs against three replicated brokers with `BROKERS=3`, killing one or two at a time. `examples/kafka/cmd/fence` shows what Kafka transactions do and do not fence when a leader is paused.
+
 ### Changed
 
 - README, Limitations, is split into what consumers must handle, what the design trades for order, and what has not been verified. The notes on `Wake` and isolation levels moved to Operations, and `LockClass` to Upgrading. New: messages are only as durable as the database's commits.
@@ -98,7 +106,8 @@ The schema stays at version 2; no migration is needed.
 - `GrantSQL` for least-privilege producer and relay roles.
 - The `enqueue()` function runs with `search_path = pg_catalog, pg_temp`, so a caller's `search_path` cannot change what it resolves.
 
-[Unreleased]: https://github.com/mantn235/outboxpg/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/mantn235/outboxpg/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/mantn235/outboxpg/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/mantn235/outboxpg/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/mantn235/outboxpg/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/mantn235/outboxpg/compare/v0.2.0...v0.2.1
