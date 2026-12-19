@@ -17,8 +17,19 @@ const (
 // outage pauses delivery instead of consuming attempts and dead-lettering the
 // backlog. It is used only by the leader's pass loop.
 type breaker struct {
-	open  bool
-	delay time.Duration
+	open   bool
+	delay  time.Duration
+	probes int // probes sent so far, over the whole term
+}
+
+// probe returns the one message that tests the destination while the breaker
+// is open: the head of a different chain each time. A failed probe is not
+// recorded, so nothing else moves the relay past a key that stays down, and
+// always probing the oldest would stop every key until that one recovers.
+func (b *breaker) probe(chains []chain) []chain {
+	c := chains[b.probes%len(chains)]
+	b.probes++
+	return []chain{{key: c.key, rows: c.rows[:1]}}
 }
 
 // failureKey is what a failure counts against when the breaker counts failed
