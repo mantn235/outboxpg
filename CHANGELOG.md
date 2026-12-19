@@ -6,7 +6,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 
-- [examples/kafka/gate.go](examples/kafka/gate.go): a `Publisher` wrapper that keeps unreachable Kafka partitions from stalling the healthy ones, and `scripts/partial.sh`, which measures it. DESIGN §6 explains partial outages.
+- [examples/kafka/gate.go](examples/kafka/gate.go): a `Publisher` wrapper that keeps unreachable Kafka partitions from stalling the healthy ones, and `scripts/partial.sh`, which measures it, also for slow partitions and outages of an hour. DESIGN §6 explains partial outages.
 
 ### Fixed
 

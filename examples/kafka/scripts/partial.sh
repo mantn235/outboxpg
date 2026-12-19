@@ -8,6 +8,13 @@
 # killed, which makes a third of the partitions unwritable, and OUTAGE
 # seconds later (default 180) it is started again.
 #
+# OUTAGE=0 kills nothing. A RUN can then take two more fields,
+# name:mode:publish-timeout:stall:backlog: stall delays each publish to broker
+# 2's partitions, and backlog first enqueues that many messages for each of
+# their keys, to start where a long outage would have led. RUN sets how many
+# seconds to enqueue (default OUTAGE + 60): keep it well above the delay of
+# blocked keys, a minute per hour of backlog, or their return is not measured.
+#
 # Output goes to OUT/<name>.log. Needs docker and go; uses the ports of
 # soak.sh, so do not run both.
 set -euo pipefail
@@ -59,9 +66,9 @@ for port in 9092 9192 9292; do
 done
 
 for r in "$@"; do
-  IFS=: read -r name mode timeout <<<"$r"
-  "$out/partial" -name "$name" -mode "$mode" -publish-timeout "$timeout" -brokers "$seeds" \
-    -victim 2 -run $((outage + 60))s -drain "${DRAIN:-180s}" >"$out/$name.log" 2>&1 &
+  IFS=: read -r name mode timeout stall backlog <<<"$r"
+  "$out/partial" -name "$name" -mode "$mode" -publish-timeout "$timeout" -stall "${stall:-0s}" -backlog "${backlog:-0}" -brokers "$seeds" \
+    -victim 2 -run "${RUN:-$((outage + 60))}s" -drain "${DRAIN:-180s}" >"$out/$name.log" 2>&1 &
   pids="$pids $!"
 done
 # Break nothing before every run has its topic and is past the start-up.
@@ -71,12 +78,14 @@ for r in "$@"; do
     sleep 1
   done
 done
-sleep 20
-echo "$(date -u +%T) kill broker 2"
-docker kill "$kafka-2" >/dev/null
-sleep "$outage"
-echo "$(date -u +%T) start broker 2"
-docker start "$kafka-2" >/dev/null
+if [ "$outage" -gt 0 ]; then
+  sleep 20
+  echo "$(date -u +%T) kill broker 2"
+  docker kill "$kafka-2" >/dev/null
+  sleep "$outage"
+  echo "$(date -u +%T) start broker 2"
+  docker start "$kafka-2" >/dev/null
+fi
 for p in $pids; do wait "$p" || echo "a run failed; see its log"; done
 pids=
 tail -qn 1 "$out"/*.log
